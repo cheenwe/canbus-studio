@@ -1,0 +1,3 @@
+# 打包 exe 所需的额外依赖（build.bat / GitHub Actions 会用到）
+-r requirements.txt
+pyinstaller>=6.3,<7.0

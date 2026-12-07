@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PyInstaller
+build/
+dist/
+*.spec.bak
+release_stage/
+
+# 生成的日志数据与自检产物
+can_logs/
+*.blf
+*.jsonl
+summary.json
+selftest*.json
+SHA256SUMS.txt
+CANRecorder_windows.zip
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地测试产物
+*.log

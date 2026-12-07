@@ -1,0 +1,130 @@
+name: Release
+
+# 打一个 v 开头的 tag（如 v2.0.0）→ 自动跑测试、打包 exe、验证 exe、发布 Release。
+# 版本号必须与 canrec/__init__.py 里的 __version__ 一致，否则构建失败。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Verify version matches tag
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path canrec/__init__.py -Pattern '__version__ = "([0-9]+\.[0-9]+\.[0-9]+)"').Matches.Groups[1].Value
+          Write-Host "源码版本: $ver"
+          $tag = "${{ github.ref_name }}"
+          $tagVer = $tag.TrimStart('v')
+          if ($ver -ne $tagVer) {
+            Write-Error "版本号不一致：源码 v$ver 与 tag $tag 不匹配，请先更新 canrec/__init__.py"
+            exit 1
+          }
+          Write-Host "版本校验通过: v$ver"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Source self-test
+        run: python tools/selftest.py --with-ui --out selftest_src.json
+
+      - name: Build exe with PyInstaller
+        run: python -m PyInstaller --clean --noconfirm can_recorder.spec
+
+      - name: Self-test the packaged exe
+        shell: pwsh
+        run: |
+          $exe = "dist/CAN总线录制工具.exe"
+          if (-not (Test-Path $exe)) { Write-Error "exe 未生成"; exit 1 }
+          $proc = Start-Process -FilePath $exe `
+            -ArgumentList "--selftest","--with-ui","--out","dist/selftest.json" `
+            -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { Write-Error "exe 自检退出码 $($proc.ExitCode)"; exit 1 }
+          $r = Get-Content "dist/selftest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $r.steps | ForEach-Object { Write-Host ("{0} {1} {2}" -f ($(if ($_.ok) {"[OK]"} else {"[FAIL]"})), $_.name, $_.detail) }
+          if (-not $r.ok) { Write-Error "exe 自检存在失败项"; exit 1 }
+          $size = [math]::Round((Get-Item $exe).Length / 1MB, 1)
+          Write-Host "exe 自检全部通过: $exe ($size MB) · v$($r.version)"
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $stage = "release_stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "dist/CAN总线录制工具.exe" -Destination $stage
+          Copy-Item "README.md" -Destination $stage
+          Copy-Item "dist/selftest.json" -Destination $stage
+          $tag = "${{ github.ref_name }}"
+          $zip = "CAN总线录制工具_${tag}_windows.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          "$hash  $zip" | Out-File -FilePath SHA256SUMS.txt -Encoding utf8
+          Write-Host "打包完成: $zip"
+          Write-Host "SHA256: $hash"
+          echo "ASSET=$zip" >> $env:GITHUB_ENV
+
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}"
+          $notes = @'
+          ## CAN 总线录制分析工具 __VER__
+
+          通过 CAN-USB 适配器录制车载 CAN 总线，实时显示车速 / 转速 / 挡位 / 脚刹 / 手刹，
+          录制结束后可直接在同一界面做曲线分析、事件识别与报告导出。**只监听，不发送。**
+
+          ### 本版功能
+          - **实时录制**：多接口支持（CANable/slcan、PCAN、Kvaser、SocketCAN、USB2CAN），CSV / JSONL / BLF 三格式同步落盘，可按大小自动分卷
+          - **实时显示**：仪表盘 + 车速/转速双轴滚动曲线 + 实时报文表 + PGN/挡位分布
+          - **数据分析**：打开任意录制批次，滚轮缩放、拖动平移、回放、事件清单（倒挡/超速/急刹/长怠速）
+          - **导出**：单文件 HTML 报告（含 SVG 曲线、挡位时间轴、事件表）、1Hz 信号 CSV、事件 JSON
+          - **无硬件体验**：接口选 `virtual_sim` 即可完整走一遍录制 → 分析 → 导出
+
+          ### 下载与运行
+          1. 下载下方 zip，解压后双击 `CAN总线录制工具.exe`（无需安装 Python）
+          2. 首次运行如被 Windows Defender 拦截，选择「更多信息 → 仍要运行」
+          3. 插上 CAN-USB 适配器，接口选 `serial`、通道填 `COM3`、波特率 `250000`
+          4. 点【开始录制】；结束点【停止录制】，数据自动保存并在分析页打开
+
+          ### 校验
+          zip 的 SHA256 见 `SHA256SUMS.txt`。构建流程内置了单元测试与 exe 自检
+          （录制 → 三格式回读 → 统计 → 报告 → 界面），全部通过才会发布。
+
+          详细接线、解析口径与常见问题见压缩包内 `README.md`。
+          '@
+          $notes = $notes.Replace('__VER__', $ver)
+          $notes | Out-File -FilePath release_notes.md -Encoding utf8
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: CAN 总线录制分析工具 ${{ github.ref_name }}
+          body_path: release_notes.md
+          draft: false
+          prerelease: false
+          files: |
+            ${{ env.ASSET }}
+            SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
