@@ -50,7 +50,7 @@ class App(tk.Tk):
 
         self.title(f"{APP_NAME} · J1939 数据采集与分析  v{version}")
         self.configure(bg=PALETTE["bg"])
-        self.minsize(1180, 760)
+        self.minsize(1120, 700)
         self._restore_geometry()
         self._set_icon()
 
@@ -63,22 +63,34 @@ class App(tk.Tk):
         self._load_queue: queue.Queue = queue.Queue()
         self._load_cancel = threading.Event()
         self._toast_job = None
-        self._overlay: Optional[tk.Frame] = None
 
         self.report_callback_exception = self._on_tk_error
         self._build()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self._bind_shortcuts()
         self.show_page("live")
-        self.after(200, self._maybe_prompt_deps)
+        self._deps_job = self.after(200, self._maybe_prompt_deps)
 
     # ------------------------------------------------------------------ 布局
     def _restore_geometry(self) -> None:
-        geom = str(self.cfg.get("window") or "1400x900")
-        if not re.match(r"^\d+x\d+([+-]\d+[+-]\d+)?$", geom):
-            geom = "1400x900"
+        geom = str(self.cfg.get("window") or "")
+        match = re.match(r"^(\d+)x(\d+)([+-]\d+[+-]\d+)?$", geom)
+        width, height, suffix = 1400, 900, ""
+        if match:
+            width, height = int(match.group(1)), int(match.group(2))
+            suffix = match.group(3) or ""
+        # 换到更小的屏幕时，既不要把窗口撑出屏幕，也不要让标题栏跑到屏幕外
+        max_w = max(1120, self.winfo_screenwidth() - 40)
+        max_h = max(700, self.winfo_screenheight() - 80)
+        width, height = min(max(width, 1120), max_w), min(max(height, 700), max_h)
+        if suffix:
+            pos = re.match(r"([+-]\d+)([+-]\d+)", suffix)
+            if pos:
+                x = max(0, min(int(pos.group(1)), max_w - width))
+                y = max(0, min(int(pos.group(2)), max_h - height))
+                suffix = f"+{x}+{y}"
         try:
-            self.geometry(geom)
+            self.geometry(f"{width}x{height}{suffix}")
         except tk.TclError:
             self.geometry("1400x900")
 
@@ -572,6 +584,9 @@ class App(tk.Tk):
             self.start_recording()
 
     def _maybe_prompt_deps(self) -> None:
+        self._deps_job = None
+        if not self.winfo_exists():
+            return
         try:
             from .recorder import can
             if can is None:
@@ -587,6 +602,15 @@ class App(tk.Tk):
             messagebox.showerror("程序异常", f"{exc_value}\n\n详细信息已写入日志：\n{config_dir() / 'logs'}")
         except Exception:
             pass
+
+    def destroy(self) -> None:
+        job = getattr(self, "_deps_job", None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        super().destroy()
 
     def on_close(self) -> None:
         try:
