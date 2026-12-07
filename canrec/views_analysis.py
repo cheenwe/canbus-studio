@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import tkinter as tk
 from tkinter import ttk
 from typing import Optional
@@ -35,6 +36,7 @@ class AnalysisView(tk.Frame):
         self._t = 0.0
         self._job = None
         self._updating_scale = False
+        self._gear_ts: list[float] = []
         self._overlay: Optional[tk.Frame] = None
         self._kpis: list[KpiCard] = []
         self._build()
@@ -181,6 +183,7 @@ class AnalysisView(tk.Frame):
         self.recording = rec
         self.stats = stats
         self.events = events
+        self._gear_ts = [p[0] for p in rec.gear_points]
         self.stop_play()
 
         for card, (title, value, unit) in zip(self._kpis, kpi_summary(stats)):
@@ -321,9 +324,7 @@ class AnalysisView(tk.Frame):
         rpm = value_at(self.recording.rpm_t, self.recording.rpm_v, self._t)
         gear = None
         if self.recording.gear_points:
-            import bisect
-            ts = [p[0] for p in self.recording.gear_points]
-            idx = max(0, bisect.bisect_right(ts, self._t) - 1)
+            idx = max(0, bisect.bisect_right(self._gear_ts, self._t) - 1)
             gear = self.recording.gear_points[idx][1]
         parts = [f"游标 {format_clock(self._t)}"]
         if speed is not None:
