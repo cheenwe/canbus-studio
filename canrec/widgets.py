@@ -72,9 +72,11 @@ class Card(tk.Frame):
         self.body.pack(fill="both", expand=True, padx=pad[0],
                        pady=(6 if title else pad[1], pad[1]))
 
-    def set_subtitle(self, text: str) -> None:
+    def set_subtitle(self, text: str, color: Optional[str] = None) -> None:
         if getattr(self, "subtitle_label", None) is not None:
             self.subtitle_label.config(text=text)
+            if color:
+                self.subtitle_label.config(fg=color)
 
 
 class KpiCard(tk.Frame):
@@ -522,8 +524,8 @@ class BarChart(tk.Canvas):
     """横向条形图（挡位占比、PGN 分布）。"""
 
     def __init__(self, parent, height: int = 180, color: str = PALETTE["accent"],
-                 unit: str = "", empty_text: str = "暂无数据", **kwargs):
-        super().__init__(parent, height=height, bg=PALETTE["card"],
+                 unit: str = "", empty_text: str = "暂无数据", width: int = 10, **kwargs):
+        super().__init__(parent, height=height, width=width, bg=PALETTE["card"],
                          highlightthickness=0, bd=0, **kwargs)
         self.items: list[tuple[str, float, Optional[str]]] = []
         self.color = color

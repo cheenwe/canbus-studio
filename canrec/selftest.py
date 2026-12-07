@@ -186,6 +186,18 @@ def run_selftest(out_path: Optional[str] = None, with_ui: bool = False,
         return (f"最高 {stats['speed_max']:.0f} km/h · 倒挡 {stats['reverse_count']} · "
                 f"超速 {stats['overspeed_count']} · 急刹 {stats['harsh_brake_count']}")
 
+    def step_devices():
+        from .devices import detect_devices, probe
+
+        devices = detect_devices()
+        for dev in devices:
+            assert dev.interface and dev.channel
+        result = probe("virtual_sim", "sim", 250000, 115200, 0.6)
+        assert result.opened, result.error
+        assert result.frames > 0, result.message()
+        return (f"枚举到 {len(devices)} 个真实设备；仿真探测 {result.frames} 帧"
+                f"（{result.ids} 个 ID）")
+
     def step_report():
         rec = load_recording(work / "synthetic.csv")
         cfg = {"overspeed_alarm": 80, "harsh_brake_ms2": 3.0, "idle_seconds": 60}
@@ -211,6 +223,7 @@ def run_selftest(out_path: Optional[str] = None, with_ui: bool = False,
     result.run("配置读写", step_config)
     result.run("仿真录制", step_record)
     result.run("三格式回读", step_load)
+    result.run("设备检测与连接测试", step_devices)
     result.run("统计与事件", step_synthetic)
     result.run("HTML 报告", step_report)
     result.run("信号导出", step_export)

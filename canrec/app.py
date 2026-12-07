@@ -16,6 +16,8 @@ from typing import Optional
 
 from . import APP_NAME, __version__
 from .analysis import build_events, compute_stats, export_bundle
+from .bus import REAL_INTERFACES
+from .devices import Device, detect_devices
 from .config import Config, config_dir
 from .loader import Recording, find_log_dirs, load_recording as load_log
 from .recorder import Recorder
@@ -24,6 +26,7 @@ from .resources import resource_path
 from .theme import PALETTE, Theme, enable_dpi_awareness
 from .widgets import configure_fonts
 from .views_analysis import AnalysisView
+from .views_devices import DeviceDialog
 from .views_live import LiveView
 from .views_messages import MessagesView
 from .views_settings import SettingsView
@@ -63,6 +66,15 @@ class App(tk.Tk):
         self._load_queue: queue.Queue = queue.Queue()
         self._load_cancel = threading.Event()
         self._toast_job = None
+        self.devices: list[Device] = []
+        self._devices_scanned = False
+        self._scanning = False
+        self._scan_token = 0
+        self._scan_started = 0.0
+        self._scan_queue: queue.Queue = queue.Queue()
+        self._scan_callbacks: list = []
+        self._scan_job = None
+        self._device_dialog = None
 
         self.report_callback_exception = self._on_tk_error
         self._build()
@@ -70,6 +82,7 @@ class App(tk.Tk):
         self._bind_shortcuts()
         self.show_page("live")
         self._deps_job = self.after(200, self._maybe_prompt_deps)
+        self._scan_job = self.after(400, self._auto_scan)
 
     # ------------------------------------------------------------------ 布局
     def _restore_geometry(self) -> None:
@@ -275,6 +288,8 @@ class App(tk.Tk):
         if not out_dir:
             messagebox.showwarning("缺少保存目录", "请先在「实时录制」页选择保存目录。")
             return
+        if not self._confirm_adapter(cfg):
+            return
         try:
             Path(out_dir).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -307,6 +322,98 @@ class App(tk.Tk):
             self.show_toast(f"录制完成，共 {snap['stats']['total']:,} 帧", "打开分析",
                             self._open_last_analysis, seconds=12)
             self.load_recording(out, switch=False)
+
+    def _confirm_adapter(self, cfg: dict) -> bool:
+        """真实接口下，如果当前电脑没检测到该通道，先提醒一次再决定是否继续。"""
+        interface = str(cfg.get("interface") or "")
+        if interface not in REAL_INTERFACES or not self._devices_scanned:
+            return True
+        channel = str(cfg.get("channel") or "").strip()
+        if any(d.interface == interface and str(d.channel) == channel for d in self.devices):
+            return True
+        found = "、".join(d.channel for d in self.devices[:5]) or "无"
+        return messagebox.askyesno(
+            "未检测到该适配器",
+            f"当前电脑上没有检测到 {channel or '（空通道）'}。\n"
+            f"已检测到：{found}\n\n"
+            "可能是没插好、驱动没装，或端口填错了。\n"
+            "仍要尝试打开吗？（无硬件可改用 virtual_sim 体验）",
+            parent=self,
+            default=messagebox.NO,
+        )
+
+    def scan_devices(self, callback=None) -> None:
+        """后台扫描适配器；结果回到主线程后再更新界面。"""
+        if callback is not None:
+            self._scan_callbacks.append(callback)
+        if self._scanning:
+            return
+        self._scanning = True
+        self._scan_started = time.time()
+        self._scan_token += 1
+        token = self._scan_token
+
+        def _work():
+            try:
+                found = detect_devices()
+            except Exception as exc:  # noqa: BLE001 - 驱动异常不能让界面挂掉
+                log.warning("设备检测失败: %s", exc)
+                found = []
+            self._scan_queue.put((token, found))
+
+        threading.Thread(target=_work, name="can-scan", daemon=True).start()
+        self.after(60, self._poll_scan)
+
+    def _poll_scan(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            token, found = self._scan_queue.get_nowait()
+        except queue.Empty:
+            if time.time() - self._scan_started > 8.0:
+                self._scanning = False
+                self._flush_scan_callbacks()
+                self.set_status("设备检测超时，请检查 USB-CAN 驱动", "warn")
+            else:
+                self.after(80, self._poll_scan)
+            return
+        if token != self._scan_token:
+            self.after(20, self._poll_scan)
+            return
+        self._scanning = False
+        self.devices = found
+        self._devices_scanned = True
+        live = self.pages.get("live")
+        if live is not None and hasattr(live, "on_devices_changed"):
+            live.on_devices_changed(found)
+        self._flush_scan_callbacks()
+
+    def _flush_scan_callbacks(self) -> None:
+        callbacks = self._scan_callbacks[:]
+        self._scan_callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback(self.devices)
+            except Exception:  # noqa: BLE001
+                log.exception("设备检测回调失败")
+
+    def _auto_scan(self) -> None:
+        self._scan_job = None
+        if not self._loading and not (self.recorder and self.recorder.running):
+            self.scan_devices()
+        self._scan_job = self.after(6000, self._auto_scan)
+
+    def show_devices(self) -> None:
+        if self._device_dialog is not None and self._device_dialog.winfo_exists():
+            self._device_dialog.lift()
+            self._device_dialog.focus_set()
+            return
+        self._device_dialog = DeviceDialog(self, on_use=self.apply_device)
+
+    def apply_device(self, device: Device) -> None:
+        self.pages["live"].apply_device(device)
+        self.show_page("live")
+        self.set_status(f"已选择 {device.channel} · {device.kind_label}", "ok")
 
     def _open_last_analysis(self) -> None:
         if self.recording is not None:
@@ -539,10 +646,12 @@ class App(tk.Tk):
 
 一、现场录制
 1. 插好 CAN-USB 适配器（CANable/slcan 需装驱动），确认串口号（如 COM3）。
-2. 「实时录制」页选择接口、通道、CAN 波特率（玉柴 J1939 通常 250000）。
-3. 选择保存目录（建议 SSD 或大容量盘），填车辆号作为文件名前缀。
-4. 点【开始录制】，仪表盘与曲线会实时刷新；结束点【停止录制】。
-5. 没有硬件时选 virtual_sim，可完整走一遍录制 → 分析 → 导出流程。
+2. 点「实时录制」页的【检测】：确认适配器已被识别；再点【测试连接】确认 2 秒内能收到报文。
+   （检测到设备只代表 USB 端已连接，能否收到数据要实测。）
+3. 选择接口、通道、CAN 波特率（玉柴 J1939 通常 250000）。
+4. 选择保存目录（建议 SSD 或大容量盘），填车辆号作为文件名前缀。
+5. 点【开始录制】，仪表盘与曲线会实时刷新；结束点【停止录制】。
+6. 没有硬件时选 virtual_sim，可完整走一遍录制 → 分析 → 导出流程。
 
 二、数据分析
 1. 「打开日志」选择录制批次目录（含 messages.csv），或「打开文件」直接选 csv/jsonl/blf。
@@ -604,12 +713,12 @@ class App(tk.Tk):
             pass
 
     def destroy(self) -> None:
-        job = getattr(self, "_deps_job", None)
-        if job:
-            try:
-                self.after_cancel(job)
-            except tk.TclError:
-                pass
+        for job in (getattr(self, "_deps_job", None), getattr(self, "_scan_job", None)):
+            if job:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
         super().destroy()
 
     def on_close(self) -> None:

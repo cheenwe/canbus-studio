@@ -197,6 +197,67 @@ class TestLoader(unittest.TestCase):
             load_recording("/nonexistent/path/xyz")
 
 
+class TestDevices(unittest.TestCase):
+    class _Port:
+        def __init__(self, device, description="", hwid="", vid=None, pid=None):
+            self.device = device
+            self.description = description
+            self.hwid = hwid
+            self.vid = vid
+            self.pid = pid
+
+    def test_serial_enumeration_and_classification(self):
+        from types import SimpleNamespace
+        import canrec.devices as devices
+
+        fake = [
+            self._Port("COM3", "USB-SERIAL CH340 (COM3)", "USB VID:PID=1A86:7523", 0x1A86, 0x7523),
+            self._Port("COM5", "CANable 2.0", "USB VID:PID=1D50:606F", 0x1D50, 0x606F),
+            self._Port("COM7", "Standard Serial over Bluetooth link", ""),
+            self._Port("/dev/cu.debug-console", "n/a", ""),
+            self._Port("/dev/cu.usbmodem1234", "n/a", ""),
+        ]
+        original = devices.list_ports
+        devices.list_ports = SimpleNamespace(comports=lambda: fake)
+        try:
+            found = devices.list_serial_devices()
+        finally:
+            devices.list_ports = original
+
+        channels = [d.channel for d in found]
+        self.assertIn("COM3", channels)
+        self.assertIn("COM5", channels)
+        self.assertNotIn("COM7", channels)                 # 蓝牙串口过滤
+        self.assertNotIn("/dev/cu.debug-console", channels)
+        self.assertIn("/dev/cu.usbmodem1234", channels)    # macOS USB 串口保留
+
+        ch340 = next(d for d in found if d.channel == "COM3")
+        self.assertFalse(ch340.likely_can)
+        self.assertIn("CH340", ch340.note)
+        canable = next(d for d in found if d.channel == "COM5")
+        self.assertTrue(canable.likely_can)
+
+    def test_summary(self):
+        from canrec.devices import Device, device_summary
+        self.assertIn("未检测到", device_summary([]))
+        one = [Device("serial", "COM3", "USB-SERIAL CH340", "", 0x1A86, 0x7523, False, "")]
+        self.assertIn("COM3", device_summary(one))
+
+    def test_probe_virtual_sim(self):
+        from canrec.devices import probe
+        result = probe("virtual_sim", "sim", seconds=0.4)
+        self.assertTrue(result.opened, result.error)
+        self.assertGreater(result.frames, 0)
+        self.assertIn("连接成功", result.message())
+
+    def test_probe_bad_port(self):
+        from canrec.devices import probe
+        result = probe("serial", "COM_DOES_NOT_EXIST_9999", seconds=0.3)
+        self.assertFalse(result.opened)
+        self.assertTrue(result.error)
+        self.assertIn("打开失败", result.message())
+
+
 class TestConfig(unittest.TestCase):
     def test_roundtrip_and_reset(self):
         with tempfile.TemporaryDirectory() as tmp:

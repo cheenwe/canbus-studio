@@ -5,6 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import filedialog, ttk
 from .analysis import format_bytes, format_duration
+from .devices import device_summary
 from .j1939 import gear_text, pgn_name
 from .theme import PALETTE
 from .widgets import BarChart, Card, DataTable, KpiCard, LineChart, Segmented, Series
@@ -50,9 +51,10 @@ class LiveView(tk.Frame):
         return lbl
 
     def _build_controls(self) -> Card:
-        card = Card(self, title="采集设置", subtitle="只监听、不发送 · 无硬件可选 virtual_sim 体验完整流程")
+        card = Card(self, title="采集设置", subtitle="正在检测适配器…")
+        self.control_card = card
         body = card.body
-        body.columnconfigure(7, weight=1)
+        body.columnconfigure(8, weight=1)
         cfg = self.app.cfg
 
         self.var_interface = tk.StringVar(value=str(cfg.get("interface", "serial")))
@@ -64,30 +66,34 @@ class LiveView(tk.Frame):
 
         self._label(body, "接口", 0, 0)
         self.cmb_interface = ttk.Combobox(body, textvariable=self.var_interface, values=INTERFACES,
-                                          state="readonly", width=12)
+                                          state="readonly", width=11)
         self.cmb_interface.grid(row=0, column=1, padx=(0, 12), pady=3)
         self._label(body, "通道/端口", 0, 2)
-        self.ent_channel = ttk.Entry(body, textvariable=self.var_channel, width=13)
-        self.ent_channel.grid(row=0, column=3, padx=(0, 12), pady=3)
-        self._label(body, "CAN 波特率", 0, 4)
+        self.cmb_channel = ttk.Combobox(body, textvariable=self.var_channel, width=15)
+        self.cmb_channel.grid(row=0, column=3, padx=(0, 4), pady=3)
+        self.cmb_channel.bind("<<ComboboxSelected>>", self._on_channel_selected)
+        ttk.Button(body, text="检测", width=5, command=self.app.show_devices).grid(
+            row=0, column=4, padx=(0, 12), pady=3)
+        self._label(body, "CAN 波特率", 0, 5)
         ttk.Combobox(body, textvariable=self.var_bitrate, values=BITRATES, width=9,
-                     state="readonly").grid(row=0, column=5, padx=(0, 12), pady=3)
-        self._label(body, "保存目录", 0, 6)
-        ttk.Entry(body, textvariable=self.var_out_dir).grid(
-            row=0, column=7, sticky="ew", padx=(0, 6), pady=3)
-        ttk.Button(body, text="浏览…", command=self._choose_dir).grid(
-            row=0, column=8, padx=(0, 12), pady=3)
-        self._label(body, "前缀", 0, 9)
-        ttk.Entry(body, textvariable=self.var_prefix, width=10).grid(
-            row=0, column=10, padx=(0, 12), pady=3)
+                     state="readonly").grid(row=0, column=6, padx=(0, 12), pady=3)
+        self._label(body, "前缀", 0, 7)
+        ttk.Entry(body, textvariable=self.var_prefix, width=9).grid(
+            row=0, column=8, sticky="ew", pady=3)
         actions = tk.Frame(body, bg=PALETTE["card"])
-        actions.grid(row=0, column=11, sticky="e")
+        actions.grid(row=0, column=9, sticky="e", padx=(12, 0))
         self.btn_start = ttk.Button(actions, text="▶  开始录制", style="Success.TButton",
                                     command=self.app.start_recording)
         self.btn_start.pack(side="left", padx=(0, 8))
         self.btn_stop = ttk.Button(actions, text="■  停止录制", style="Danger.TButton",
                                    command=self.app.stop_recording, state="disabled")
         self.btn_stop.pack(side="left")
+
+        self._label(body, "保存目录", 1, 0)
+        ttk.Entry(body, textvariable=self.var_out_dir).grid(
+            row=1, column=1, columnspan=7, sticky="ew", padx=(0, 6), pady=(5, 0))
+        ttk.Button(body, text="浏览…", command=self._choose_dir).grid(
+            row=1, column=8, sticky="w", pady=(5, 0))
         return card
 
     def _build_kpis(self) -> tk.Frame:
@@ -382,6 +388,28 @@ class LiveView(tk.Frame):
         self.var_serial_baud.set(str(cfg.get("serial_baud", "115200")))
         self.var_prefix.set(str(cfg.get("prefix", "canlog")))
         self.var_out_dir.set(str(cfg.get("out_dir", "")))
+
+    def _on_channel_selected(self, _event=None) -> None:
+        """从下拉里选了设备通道，就把接口类型一起切过去。"""
+        channel = self.var_channel.get().strip()
+        for dev in self.app.devices:
+            if str(dev.channel) == channel:
+                self.var_interface.set(dev.interface)
+                break
+
+    def on_devices_changed(self, devices) -> None:
+        channels = sorted({str(d.channel) for d in devices})
+        self.cmb_channel.configure(values=channels)
+        if devices:
+            self.control_card.set_subtitle(device_summary(devices), PALETTE["ok"])
+        else:
+            self.control_card.set_subtitle(device_summary(devices), PALETTE["warn"])
+
+    def apply_device(self, device) -> None:
+        self.var_interface.set(device.interface)
+        self.var_channel.set(str(device.channel))
+        if device.interface == "serial":
+            self.var_serial_baud.set("115200")
 
     def on_show(self) -> None:
         if self.chart.winfo_width() > 10:

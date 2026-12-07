@@ -25,6 +25,7 @@ from .analysis import (
     gear_distribution,
 )
 from .config import Config
+from .devices import detect_devices, probe
 from .j1939 import gear_text
 from .loader import load_recording
 from .report import build_report
@@ -35,6 +36,30 @@ def _load(path: str, cfg: Config):
     events = build_events(rec, dict(cfg))
     stats = compute_stats(rec, dict(cfg), events)
     return rec, stats, events
+
+
+def cmd_devices(args, cfg: Config) -> int:
+    devices = detect_devices()
+    if not devices:
+        print("未检测到 USB-CAN 适配器。")
+        print("请检查：USB 是否插好、驱动是否安装（设备管理器看端口）、换一个 USB 口再试。")
+        print("无硬件时可用：python can_recorder_gui.py，接口选 virtual_sim")
+        return 0
+    print(f"检测到 {len(devices)} 个设备：")
+    for i, dev in enumerate(devices, 1):
+        flag = "CAN" if dev.likely_can else "可能"
+        print(f"  [{i}] {dev.interface:10s} {str(dev.channel):22s} "
+              f"{dev.display_desc or '-':32s} {flag} {dev.note}")
+    if args.probe:
+        bitrate = cfg.get_int("bitrate", 250000)
+        serial_baud = cfg.get_int("serial_baud", 115200)
+        print("\n开始逐个测试连接（每个 2 秒）…")
+        for dev in devices:
+            result = probe(dev.interface, dev.channel, bitrate, serial_baud, 2.0)
+            print(f"  {dev.channel}: {result.message()}")
+            if result.hint:
+                print("    " + result.hint.replace("\n", "\n    "))
+    return 0
 
 
 def cmd_info(args, cfg: Config) -> int:
@@ -97,6 +122,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="", help="指定配置文件（默认读取用户配置）")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_dev = sub.add_parser("devices", help="检测 USB-CAN 适配器")
+    p_dev.add_argument("--probe", action="store_true", help="逐个测试能否收到报文（每个 2 秒）")
+
     p_info = sub.add_parser("info", help="打印统计摘要")
     p_info.add_argument("path")
     p_info.add_argument("--json", action="store_true", help="同时输出 JSON")
@@ -117,8 +145,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cfg = Config.load(Path(args.config)) if args.config else Config.load()
 
-    handlers = {"info": cmd_info, "report": cmd_report, "signals": cmd_signals,
-                "events": cmd_events}
+    handlers = {"devices": cmd_devices, "info": cmd_info, "report": cmd_report,
+                "signals": cmd_signals, "events": cmd_events}
     try:
         return handlers[args.command](args, cfg)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:

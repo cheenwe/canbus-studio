@@ -24,6 +24,7 @@ from collections import deque
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from .bus import open_bus
 from .j1939 import (
     DecodeParams,
     GEAR_CODES_EXT,
@@ -278,37 +279,15 @@ class Recorder:
 
     # ------------------------------------------------------------------ 总线
     def _make_bus(self):
-        if can is None:
-            raise RuntimeError("未安装 python-can，请先执行 pip install -r requirements.txt")
         itf = str(self.cfg.get("interface", "serial"))
-        ch = str(self.cfg.get("channel", "") or "").strip()
-        br = int(float(self.cfg.get("bitrate", 250000) or 250000))
-        serial_baud = int(float(self.cfg.get("serial_baud", 115200) or 115200))
-
-        try:
-            if itf == "virtual_sim":
-                return _SimBus(self.params, self._stop_event)
-            if itf == "virtual":
-                return can.Bus(interface="virtual", channel=ch or "vcan0",
-                               receive_own_messages=True)
-            if itf == "socketcan":
-                return can.Bus(interface="socketcan", channel=ch or "can0", bitrate=br)
-            if itf == "serial":
-                if not ch:
-                    raise RuntimeError("串口模式需要填写通道，例如 COM3 或 /dev/ttyACM0")
-                return can.Bus(interface="serial", channel=ch,
-                               baudrate=serial_baud, bitrate=br)
-            if itf == "pcan":
-                return can.Bus(interface="pcan", channel=ch or "PCAN_USBBUS1", bitrate=br)
-            if itf == "kvaser":
-                return can.Bus(interface="kvaser", channel=int(ch or 0), bitrate=br)
-            if itf == "usb2can":
-                return can.Bus(interface="usb2can", channel=ch, bitrate=br)
-        except RuntimeError:
-            raise
-        except Exception as exc:  # 驱动缺失、端口占用等
-            raise RuntimeError(f"打开 {itf} 接口失败：{exc}") from exc
-        raise RuntimeError(f"不支持的接口: {itf}")
+        if itf == "virtual_sim":
+            return _SimBus(self.params, self._stop_event)
+        return open_bus(
+            itf,
+            str(self.cfg.get("channel", "") or ""),
+            int(float(self.cfg.get("bitrate", 250000) or 250000)),
+            int(float(self.cfg.get("serial_baud", 115200) or 115200)),
+        )
 
     # ------------------------------------------------------------------ 单帧
     def _handle_msg(self, msg: Any) -> None:
