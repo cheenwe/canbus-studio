@@ -147,36 +147,57 @@ class _SimBus:
         self.stop_event = stop_event
 
     def __iter__(self) -> Iterable:
+        # 按真实时间补帧，而不是按循环次数。CI runner 上 sleep(0.01) 可能实际
+        # 30ms+，按 tick 计数会掉帧（1.6s 只录到十几帧），导致测试不稳定。
         t0 = time.time()
-        tick = 0
+        next_at = {"speed": t0, "rpm": t0, "gear": t0, "temp": t0}
+        period = {"speed": 0.1, "rpm": 0.05, "gear": 0.2, "temp": 1.0}
         while not self.stop_event.is_set():
-            t = time.time() - t0
-            speed, gear, service, parking = _sim_profile(t)
-            rpm = 620.0 + max(0.0, speed) * 24.0 + 6.0 * math.sin(t * 3)
+            now = time.time()
             msgs = []
-            # 车速 10Hz、转速 20Hz、挡位 5Hz、冷却液温度 1Hz
-            if tick % 10 == 0:
+
+            # 车速 + 制动开关 10Hz
+            while next_at["speed"] <= now and not self.stop_event.is_set():
+                st = next_at["speed"] - t0
+                speed, _gear, service, parking = _sim_profile(st)
                 msgs.append(can.Message(
                     arbitration_id=0x18FEF100, is_extended_id=True, channel="sim",
-                    data=_encode_speed(speed, service, parking, self.params), timestamp=time.time()))
-            if tick % 5 == 0:
+                    data=_encode_speed(speed, service, parking, self.params),
+                    timestamp=next_at["speed"]))
+                next_at["speed"] += period["speed"]
+
+            # 转速 20Hz
+            while next_at["rpm"] <= now and not self.stop_event.is_set():
+                st = next_at["rpm"] - t0
+                speed, _gear, _service, _parking = _sim_profile(st)
+                rpm = 620.0 + max(0.0, speed) * 24.0 + 6.0 * math.sin(st * 3)
                 msgs.append(can.Message(
                     arbitration_id=0x18F00400, is_extended_id=True, channel="sim",
-                    data=_encode_rpm(rpm, self.params), timestamp=time.time()))
-            if tick % 20 == 0:
+                    data=_encode_rpm(rpm, self.params), timestamp=next_at["rpm"]))
+                next_at["rpm"] += period["rpm"]
+
+            # 挡位 5Hz
+            while next_at["gear"] <= now and not self.stop_event.is_set():
+                st = next_at["gear"] - t0
+                _speed, gear, _service, _parking = _sim_profile(st)
                 msgs.append(can.Message(
                     arbitration_id=0x18F00500, is_extended_id=True, channel="sim",
-                    data=_encode_gear(gear, self.params), timestamp=time.time()))
-            if tick % 100 == 0:
+                    data=_encode_gear(gear, self.params), timestamp=next_at["gear"]))
+                next_at["gear"] += period["gear"]
+
+            # 冷却液温度 1Hz
+            while next_at["temp"] <= now and not self.stop_event.is_set():
                 temp = bytearray(8)
-                temp[0] = int(80 + 40) & 0xFF       # 冷却液 80℃
+                temp[0] = 120 & 0xFF             # 冷却液 80℃ + 40 偏移
                 msgs.append(can.Message(
                     arbitration_id=0x18FEEE00, is_extended_id=True, channel="sim",
-                    data=bytes(temp), timestamp=time.time()))
+                    data=bytes(temp), timestamp=next_at["temp"]))
+                next_at["temp"] += period["temp"]
+
             for msg in msgs:
                 yield msg
-            tick += 1
-            time.sleep(0.01)
+            # 只用于让出 CPU，帧率由上面的时间戳决定
+            time.sleep(0.005)
 
     def shutdown(self) -> None:
         return None
