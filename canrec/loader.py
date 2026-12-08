@@ -213,9 +213,21 @@ def find_log_dirs(base: str | Path, limit: int = 30) -> list[Path]:
     except OSError:
         return []
     # 按“录制开始时间”倒序（长录制的 mtime 是结束时间，用它排会错位）
-    def _key(p: Path) -> float:
+    def _key(p: Path) -> tuple:
         started = batch_started_at(p)
-        return started.timestamp() if started else 0.0
+        base = started.timestamp() if started else 0.0
+        # summary.json 的开始时间可能只精确到秒，甚至多个批次共用同一个值；
+        # 此时用目录名里的 _YYYYmmdd_HHMMSS 做 tie-breaker，保证排序不依赖
+        # iterdir() 的文件系统顺序（各平台不一致，CI 上曾因此翻序）。
+        stamp = 0.0
+        match = _BATCH_STAMP.search(p.name)
+        if match:
+            try:
+                stamp = datetime.strptime(
+                    match.group("d") + match.group("t"), "%Y%m%d%H%M%S").timestamp()
+            except ValueError:
+                pass
+        return (base, stamp, p.name)
 
     found.sort(key=_key, reverse=True)
     return found[:limit]
