@@ -652,7 +652,9 @@ class Recorder:
             "size_mb": f"{size / 1048576:.2f}",
         })
         rows.sort(key=lambda r: str(r.get("started_at", "")))
-        tmp = index_path + ".tmp"
+        # 唯一临时名：录制中 start/stop 与界面刷新可能并发写索引，
+        # 固定 .tmp 名会让两个线程交错写同一文件，产生损坏 CSV。
+        tmp = f"{index_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             with open(tmp, "w", newline="", encoding="utf-8-sig") as fh:
                 writer = csv.DictWriter(fh, fieldnames=SESSION_FIELDS, extrasaction="ignore")
@@ -771,7 +773,9 @@ class Recorder:
             "error": self.error,
         }
         path = os.path.join(self.out_dir, "summary.json")
-        tmp = path + ".tmp"
+        # 唯一临时名：录制中 start/stop 与界面刷新可能并发写汇总，
+        # 固定 .tmp 名会让两个线程交错写同一文件，产生 "Extra data" 损坏 JSON。
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
