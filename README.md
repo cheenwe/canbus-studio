@@ -1,13 +1,17 @@
-# CAN 总线录制分析工具（Windows 图形界面 · 可打包 exe）
+# CANBus Studio
 
-通过 **CAN-USB 适配器**录制车载 CAN 总线数据，边录边解析 SAE J1939 **车速 / 转速 / 挡位 / 脚刹 / 手刹**，
-实时仪表盘 + 滚动曲线 + 报文表格同步显示；录制结束后可在同一界面做**曲线分析、回放、事件识别、报告导出**。
+> 协议可插拔的 CAN 总线录制分析工作台 · Windows 图形界面 · 可打包 exe
 
-**只监听、不发送**任何报文，不影响车辆总线。
+**CANBus Studio** 通过 CAN-USB 适配器**只监听、不发送**地接入总线，录制原始帧的同时按所选协议解析出工程信号，
+实时仪表盘 + 滚动曲线 + 报文表格同步显示；录制结束后可在同一界面做曲线回放、事件识别与报告导出。
+
+协议层是插件式的：内置 **J1939**（商用车车速/转速/挡位/制动，默认）、**Raw CAN**、**DBC**（自带轻量解析器，
+无需额外依赖）、**CANopen**（心跳/紧急/TPDO，可选 EDS）、**UDS / ISO-TP**（多帧重组与诊断服务）。
+原始 8 字节始终完整落盘，解码口径变化时可事后重算，不会丢数据。新增协议只需实现一个插件类。
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│  CAN 总线录制分析工具          [打开日志] [最近录制] [帮助]   ● 就绪      │
+│  CANBus Studio                 [打开日志] [最近录制] [帮助]   ● 就绪      │
 ├──────────────────────────────────────────────────────────────────────────┤
 │  实时录制  |  数据分析  |  报文浏览  |  设置                              │
 ├──────────────────────────────────────────────────────────────────────────┤
@@ -33,17 +37,34 @@
 | **实时录制** | 选择接口/通道/波特率/保存目录，一键开始；六项指标卡（车速、转速、挡位、脚刹、手刹、帧率）、双轴滚动曲线、实时报文表、PGN 与挡位分布实时刷新 |
 | **数据分析** | 打开录制批次（目录或单个 csv/jsonl/blf）；曲线滚轮缩放、拖动平移、点击定位；按 1x~30x 回放；挡位时长、PGN 分布、事件清单（倒挡 / 超速 / 急刹 / 长怠速），双击事件跳转 |
 | **报文浏览** | 按 CAN ID 前缀、PGN、数据 HEX 过滤；分页浏览（每页 1000 帧）；选中任一帧查看 PGN、逐字节二进制与解码结果 |
-| **设置** | 连接默认值、保存目录与分卷大小、J1939 字节/位口径、分析阈值；配置落盘，下次启动自动恢复 |
+| **设置** | 连接默认值、保存目录与分卷大小、落盘刷新间隔、**协议插件与 DBC/EDS 路径**、J1939 字节/位口径、分析阈值与通用事件规则；配置落盘，下次启动自动恢复 |
 | **适配器检测** | 自动枚举串口 / PCAN / Kvaser / SocketCAN，显示 VID/PID 与识别结果；【测试连接】实测 2 秒能否收到报文 |
 
 其他能力：
 
+- **默认存到 exe 同级的 `data` 目录**：按 `日期/前缀_开始时间` 分文件夹，附 `README.txt` 说明与 `sessions.csv` 索引，拷走整个程序目录即可带走全部数据；
 - **三种格式同步落盘**：CSV（Excel 直读）、JSONL（程序解析首选）、BLF（CANoe/CANalyzer 可回放），另加 `summary.json` 记录解析口径与统计；
+- **实时可读**：录制中每 1 秒把缓冲刷到磁盘、每 10 秒 `fsync`，录制期间就能打开文件看数据，断电最多丢 1 秒；
 - **自动分卷**：单卷超过设定大小自动切到 `messages_part002.csv`，长时间录制不会出现超大文件；
 - **免硬件体验**：接口选 `virtual_sim`，程序生成一段包含起步、巡航、制动、倒挡、超速的仿真数据，可完整走通录制→分析→导出；
 - **单文件 HTML 报告**：内联 SVG 曲线、挡位时间轴、事件表、PGN 分布，直接发微信/邮件，双击即可看，打印也正常；
-- **命令行**：`python -m canrec.cli info|report|signals|events`，方便在工控机上写脚本批处理；
+- **通用信号**：每行 CSV/JSONL 增加 `signals` JSON 列，任意协议的信号都能落盘、回读、重采样与导出；事件规则可针对任意信号配置；
+- **命令行**：`python -m canrec.cli protocols|info|report|signals|events`，方便在工控机上写脚本批处理；
 - **自检**：`--selftest` 会把录制、回读、统计、报告、界面全部跑一遍，CI 与打包流程都靠它兜底。
+
+### 协议支持
+
+| 协议 | 名称 | 说明 | 依赖 |
+|---|---|---|---|
+| SAE J1939 | `j1939`（默认） | 商用车车速/转速/挡位/制动，字节偏移可配置 | 无 |
+| Raw CAN | `raw` | 原始帧透传，不做解析，万能兜底 | 无 |
+| DBC | `dbc` | 按 `.dbc` 文件解析任意报文与信号，支持 Intel/Motorola 字节序、有符号、factor/offset；装了 `cantools` 时自动用其解析复杂 DBC | 无（内置解析器） |
+| CANopen | `canopen` | 心跳、紧急报文、TPDO1~4；配置 EDS 后按对象字典还原带名字的信号 | 无（EDS 可选） |
+| UDS / ISO-TP | `isotp` | 单帧/首帧/连续帧重组，解析 DTC、VIN、DID、OBD PID；只监听不发送 | 无 |
+
+在「设置 → 协议插件」选择协议并填好 DBC / EDS 路径即可；命令行可用 `python -m canrec.cli protocols --detail` 查看每个协议能解出哪些信号。
+
+**新增协议**：在 `canrec/protocols/` 下新建一个模块，实现 `signal_specs()` 与 `decode()`（有状态协议继承 `StreamingPlugin` 并实现 `feed()`），用 `@register("名字", "说明")` 装饰并在 `__init__.py` 导入一行即可。录制、存储、分析、报告层都不需要改动。
 
 ---
 
@@ -51,18 +72,19 @@
 
 ### A. 用打包好的 exe（现场电脑推荐）
 
-1. 下载 Release 里的 `CAN总线录制工具_v*.zip`，解压后双击 `CAN总线录制工具.exe`（无需安装 Python）。
+1. 下载 Release 里的 `CANBusStudio_v*.zip`，解压后双击 `CANBusStudio.exe`（无需安装 Python）。
 2. 插上 CAN-USB 适配器、装好驱动，在设备管理器确认串口（如 `COM3`）。
 3. 点【检测】确认适配器已被识别，再点【测试连接】确认 2 秒内能收到报文（详见第三节）。
-4. 选 `serial` / `COM3` / `250000`，选一个空间足够的目录（建议 SSD），前缀可填车辆号。
-5. 点 **开始录制**；结束点 **停止录制**。数据自动保存，并自动载入分析页。
+4. 选 `serial` / `COM3` / `250000`，前缀可填车辆号；保存目录默认就是 exe 同级的 `data`，一般不用改。若不是 J1939 车辆，先到「设置 → 协议插件」切到 `dbc` / `canopen` / `isotp` 并填好对应文件。
+5. 点 **开始录制**；结束点 **停止录制**。数据自动保存（`data/日期/前缀_开始时间/`），并自动载入分析页。
+   录制中点「保存目录」旁的 **打开** 就能看到文件正在变大。
 
 > 首次运行如被 Windows Defender 拦截：更多信息 → 仍要运行。
 
 ### B. 用源码运行（开发调试）
 
 ```bash
-cd can-recorder
+cd canbus-studio
 python -m pip install -r requirements.txt
 
 python can_recorder_gui.py          # 或 python -m canrec
@@ -75,6 +97,9 @@ python can_recorder_gui.py          # 或 python -m canrec
 ```bash
 # 自检（含界面冒烟测试；结果写入 JSON，退出码 0 表示全通过）
 python can_recorder_gui.py --selftest --with-ui --out selftest.json
+
+# 命令行：列出协议插件及其信号
+python -m canrec.cli protocols --detail
 
 # 命令行：检测适配器（--probe 会逐个实测 2 秒）
 python -m canrec.cli devices --probe
@@ -153,16 +178,58 @@ USB-CAN 适配器         车辆 OBD/CAN 接口
 
 ## 五、录制文件
 
-每次录制生成一个时间戳目录：
+### 默认保存位置
+
+**程序所在目录下的 `data`**（exe 同级，绿色软件、拷走即用）：
 
 ```
-can_logs/YC001_20261207_101500/
+CANBusStudio.exe
+data/
+├── README.txt                  # 第一次录制时自动生成的目录说明
+├── sessions.csv                # 所有录制的索引，按开始时间排序
+└── 2026-12-07/
+    ├── YC001_20261207_101500/
+    └── YC001_20261207_143012/
+```
+
+- 目录名就是**录制开始时间**：`<前缀>_<YYYYmmdd_HHMMSS>`，按日期分文件夹，找数据不用翻时间戳。
+- 同一秒内重复开始会自动加后缀 `_2`、`_3`，不会覆盖已有数据。
+- 程序目录不可写（例如装在 `C:\Program Files`）时，自动退到
+  `%LOCALAPPDATA%\CANRecorder\data`（macOS：`~/Library/Application Support/CANRecorder/data`），
+  并在界面上弹提示告诉你实际位置。想固定在别处就在设置里改「保存目录」。
+- 实时页「保存目录」右侧的**打开**按钮直接弹出资源管理器/Finder 到该目录。
+
+### 实时落盘
+
+录制线程每 `flush_seconds`（默认 1 秒，设置页可调 0.2~60）把 CSV/JSONL 缓冲刷到磁盘，
+每 10 秒 `fsync` 一次，因此**录制过程中就能用 Excel 或本工具打开正在写的文件**，
+突然断电/拔线最多丢最后 1 秒左右的数据，不会整段丢失。
+
+`sessions.csv` 与 `summary.json` 也随录制状态实时更新：开始时写 `status=recording`，
+停止后改成 `finished`，所以即使程序异常退出，也能从索引看出哪一次是没正常结束的。
+
+### 单次录制目录内容
+
+```
+data/2026-12-07/YC001_20261207_101500/
 ├── messages.csv        # UTF-8 BOM，Excel 直接打开
 ├── messages.jsonl      # 每行一条 JSON，程序解析首选
 ├── messages.blf        # 标准二进制日志，CANoe/CANalyzer 可回放
 ├── messages_part002.csv / .jsonl / .blf   # 超过分卷上限时出现
-└── summary.json        # 解析口径、统计、分卷清单
+└── summary.json        # 解析口径、统计、分卷清单、开始时间
 ```
+
+### sessions.csv
+
+| 列 | 说明 |
+|---|---|
+| `started_at` / `ended_at` | 开始、结束的本机时间 |
+| `duration_s` | 录制时长（秒） |
+| `frames` | 总帧数 |
+| `prefix` / `interface` / `channel` / `bitrate` | 录制参数 |
+| `folder` | 相对 `out_dir` 的路径，如 `2026-12-07/YC001_20261207_101500` |
+| `status` | `recording` / `finished` |
+| `size_mb` | 数据大小 |
 
 ### CSV / JSONL 字段（schema v2）
 
@@ -182,7 +249,10 @@ can_logs/YC001_20261207_101500/
 | `gear_raw` | 挡位原始字节 |
 | `service_brake` / `parking_brake` | 1=踩下/拉起，0=松开，空=无数据 |
 | `source` | `bus`（真实总线）或 `sim`（仿真） |
+| `signals` | **协议无关的通用信号 JSON**：`{"信号名": 值, ...}`，DBC/CANopen/UDS 等协议的信号都在这里 |
 
+> J1939 专有列继续写出，老日志与 Excel 用法不变；其他协议的专有列为空，信号全部在 `signals` 里。
+>
 > **v1 → v2 变化**：`gear` 从「1 挡」这类中文改为短码 `1`，中文放到新增的 `gear_text` 列；
 > 新增 `schema_version`、`parts`、`duration_s`。程序读取旧文件仍然兼容（自动识别中文写法）。
 
@@ -191,11 +261,17 @@ can_logs/YC001_20261207_101500/
 ```json
 {
   "schema_version": 2,
+  "app_version": "2.1.0",
+  "status": "finished",
   "started_at": "2026-12-07 10:15:00",
+  "start_epoch": 1796638500.123,
   "duration_s": 1832.4,
   "interface": "serial",
   "channel": "COM3",
   "bitrate": 250000,
+  "protocol": "j1939",
+  "protocol_config": { "protocol": "j1939", "speed_byte": 1, "rpm_byte": 3 },
+  "signal_schema": [ { "key": "speed_kmh", "name": "车速", "unit": "km/h", "kind": "number", "axis": "speed" } ],
   "j1939": { "speed_byte": 1, "rpm_byte": 3, "gear_byte": 3,
              "service_brake_byte": 5, "service_brake_bit": 0,
              "parking_brake_byte": 5, "parking_brake_bit": 1,
@@ -287,20 +363,27 @@ can_logs/YC001_20261207_101500/
 5. **串口被占用？** 关闭其他 CAN 上位机软件后重试。
 6. **磁盘空间？** 250k 总线满载约每秒数千帧，长时间录制请确保 SSD 空间充足；建议开分卷（默认 256 MB）。
 7. **界面卡顿？** 录制线程与界面解耦，界面只显示最近 800 帧，卡顿不会丢帧；完整数据始终落盘。
+8. **数据存哪了？** 默认在 exe 同级的 `data/日期/前缀_开始时间/`；实时页点「打开」直接跳过去。
+   装在 `Program Files` 下不可写时会自动改存 `%LOCALAPPDATA%\CANRecorder\data`，界面会提示。
+9. **录到一半断电会全丢吗？** 不会。每 1 秒刷盘、每 10 秒 `fsync`，最多丢最后 1 秒；
+   `sessions.csv` 里状态仍是 `recording` 的那次就是异常中断的。
+10. **Excel 打开 CSV 乱码？** 文件是 UTF-8 BOM，用 Excel 直接双击即可；若用 WPS 请选 UTF-8 编码导入。
 
 ---
 
 ## 十、二次开发
 
 ```
-can-recorder/
-├── can_recorder_gui.py      # 入口：--version / --selftest / 启动界面
+canbus-studio/
+├── can_recorder_gui.py      # 入口：--version / --selftest / 启动界面（文件名保持不变）
 ├── canrec/
-│   ├── j1939.py             # PGN 提取、信号解码、挡位编码
+│   ├── j1939.py             # J1939 底层解码（PGN/SPN、挡位编码）
+│   ├── protocols/           # 协议插件：base(类型/注册表) + j1939/raw/dbc/canopen/isotp
+│   │   └── base.py          # RawFrame / SignalSpec / 插件接口 / 注册表
 │   ├── bus.py               # 总线打开（录制与连接测试共用）
 │   ├── devices.py           # USB-CAN 检测与 2 秒连接测试
-│   ├── recorder.py          # 录制引擎、三格式写入、分卷、实时统计
-│   ├── loader.py            # CSV/JSONL/BLF 回读（兼容 v1）
+│   ├── recorder.py          # 录制引擎、三格式写入、分卷、实时落盘、会话索引
+│   ├── loader.py            # CSV/JSONL/BLF 回读（兼容 v1 与新旧目录布局）
 │   ├── analysis.py          # 统计、事件识别、抽稀、重采样、导出
 │   ├── report.py            # 单文件 HTML 报告（内联 SVG）
 │   ├── theme.py             # 配色、字体、ttk 样式
@@ -309,7 +392,8 @@ can-recorder/
 │   ├── app.py               # 主窗口与页面调度
 │   ├── selftest.py          # 无界面 + 界面自检
 │   └── cli.py               # 命令行批处理
-├── tests/test_core.py       # 24 个单元测试
+├── tests/test_core.py       # 核心单元测试
+├── tests/test_protocols.py  # 协议插件与通用信号链路测试
 ├── tools/selftest.py        # CI 入口
 ├── tools/make_icon.py       # 重新生成 assets 图标（需 Pillow）
 ├── assets/                  # app.ico / logo.png
@@ -334,7 +418,7 @@ python tools/make_icon.py
 双击 build.bat
 ```
 
-流程：装依赖 → 单元测试 → 无界面自检 → PyInstaller 打包 → **运行 exe 自检** → 输出 `dist\CAN总线录制工具.exe`。
+流程：装依赖 → 单元测试 → 无界面自检 → PyInstaller 打包 → **运行 exe 自检** → 输出 `dist\CANBusStudio.exe`。
 任何一步失败都会中止，不会产出“看起来成功但打不开”的 exe。
 
 > macOS / Linux 无法生成 Windows exe，请用 GitHub Actions。
@@ -348,21 +432,21 @@ python tools/make_icon.py
 | 工作流 | 触发 | 作用 |
 |---|---|---|
 | `CI` | push / PR | Ubuntu、Windows、macOS 三平台跑单元测试与自检；Windows 额外跑界面冒烟测试 |
-| `Build Windows exe` | push 到 main / PR / 手动 | 打包 exe → **运行 exe 自检** → 上传 Artifact（`CANRecorder-windows-x64`） |
+| `Build Windows exe` | push 到 main / PR / 手动 | 打包 exe → **运行 exe 自检** → 上传 Artifact（`CANBusStudio-windows-x64`） |
 | `Release` | 推送 `v*` tag | 校验版本号 → 测试 → 打包 → exe 自检 → 发布 Release（zip + SHA256） |
 
 ### 首次配置（一次即可）
 
-1. 在 GitHub 新建空仓库（如 `can-recorder`）。
+1. 在 GitHub 新建空仓库（如 `canbus-studio`）。
 2. 把本目录作为仓库根目录推送（`.github`、spec、assets 都要推）：
 
 ```bash
-cd can-recorder
+cd canbus-studio
 git init
 git add .
-git commit -m "feat: CAN 录制分析工具 v2.0.0"
+git commit -m "feat: CANBus Studio 多协议录制分析工具 v3.0.0"
 git branch -M main
-git remote add origin git@github.com:<你的用户名>/can-recorder.git
+git remote add origin git@github.com:<你的用户名>/canbus-studio.git
 git push -u origin main
 ```
 
@@ -380,7 +464,7 @@ git push origin main --tags
 
 推送后：Actions 里可见「Release」在跑，约 3~6 分钟完成，自动创建 Release 并附：
 
-- `CAN总线录制工具_v2.0.1_windows.zip`（exe + README + selftest.json）
+- `CANBusStudio_v3.0.0_windows.zip`（exe + README + selftest.json）
 - `SHA256SUMS.txt`
 
 **版本校验**：工作流读取 `canrec/__init__.py` 的 `__version__`，与 tag 去掉 `v` 后比对，不一致直接失败，
@@ -392,6 +476,26 @@ git push origin main --tags
 ---
 
 ## 十二、变更记录
+
+### v3.0.0
+
+- 项目改名 **CANBus Studio**，定位从 J1939 专用工具升级为**协议可插拔的通用 CAN 录制分析工作台**；
+- 新增协议插件框架（`canrec/protocols/`）：`RawFrame` / `SignalSpec` / 注册表，支持无状态与有状态（多帧）解码；
+- 内置五种协议：`j1939`（默认）、`raw`、`dbc`（自带解析器，支持 Intel/Motorola/有符号/factor/offset）、`canopen`（心跳/紧急/TPDO，可选 EDS 映射）、`isotp`（UDS 多帧重组与 DTC/VIN/DID/OBD PID 解析）；
+- CSV/JSONL 新增 `signals` JSON 列，`summary.json` 新增 `protocol` / `protocol_config` / `signal_schema`，J1939 专有列继续写出保持兼容；
+- 事件识别支持任意信号的自定义规则（设置页 `event_rules`），1Hz 导出自动带上通用信号列；
+- 设置页新增「协议插件」区块，命令行新增 `protocols --detail`；自检覆盖全部协议。
+
+### v2.1.0
+
+- **默认存到程序目录下的 `data`**（exe 同级），不再用「文档/CANRecorderLogs」；老配置自动迁移；
+- 目录按 `日期/前缀_开始时间` 分层，同秒重名自动加 `_2`；首次录制生成 `README.txt` 说明；
+- 新增 `sessions.csv` 录制索引（开始/结束时间、时长、帧数、参数、状态、大小），按开始时间排序；
+- **实时落盘**：每 `flush_seconds`（默认 1 秒）刷缓冲、每 10 秒 `fsync`，录制中即可读文件，断电最多丢 1 秒；
+- `summary.json` 增加 `app_version`、`status`（recording/finished）、`start_epoch`，改为原子写入；
+- 程序目录不可写时自动退到用户数据目录并提示；实时页新增「打开」按钮直达保存目录；
+- 设置页新增「落盘刷新 (秒)」；`find_log_dirs` 同时识别新旧两种目录布局；
+- 单元测试 24 → 33 个，自检增加落盘、索引、目录布局校验。
 
 ### v2.0.0
 

@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal enabledelayedexpansion
 REM ============================================================
 REM  CAN 总线录制分析工具 - 本地一键打包
-REM  双击运行，产出 dist\CAN总线录制工具.exe
+REM  双击运行，产出 dist\CANBusStudio.exe
 REM  流程：装依赖 -> 跑单元测试 -> 无界面自检 -> 打包 -> exe 自检
 REM  注意：exe 只能在 Windows 上生成（macOS/Linux 请用 GitHub Actions）
 REM ============================================================
@@ -55,12 +55,12 @@ if errorlevel 1 (
 )
 
 echo [6/6] 验证 exe（自检写入 dist\selftest.json）...
-if not exist "dist\CAN总线录制工具.exe" (
+if not exist "dist\CANBusStudio.exe" (
     echo 错误：exe 未生成
     pause
     exit /b 1
 )
-"dist\CAN总线录制工具.exe" --selftest --with-ui --out "dist\selftest.json"
+"dist\CANBusStudio.exe" --selftest --with-ui --out "dist\selftest.json"
 if errorlevel 1 (
     echo 错误：exe 自检未通过，请查看 dist\selftest.json
     pause
@@ -69,7 +69,7 @@ if errorlevel 1 (
 
 echo.
 echo ============================================================
-echo  打包完成：%~dp0dist\CAN总线录制工具.exe
+echo  打包完成：%~dp0dist\CANBusStudio.exe
 echo  自检结果：%~dp0dist\selftest.json
 echo  可直接拷到任意 Windows 电脑双击运行。
 echo ============================================================

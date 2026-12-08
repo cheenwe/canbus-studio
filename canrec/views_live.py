@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, ttk
 from .analysis import format_bytes, format_duration
 from .devices import device_summary
@@ -94,6 +95,8 @@ class LiveView(tk.Frame):
             row=1, column=1, columnspan=7, sticky="ew", padx=(0, 6), pady=(5, 0))
         ttk.Button(body, text="浏览…", command=self._choose_dir).grid(
             row=1, column=8, sticky="w", pady=(5, 0))
+        ttk.Button(body, text="打开", width=5, command=self._open_data_dir).grid(
+            row=1, column=9, sticky="w", padx=(12, 0), pady=(5, 0))
         return card
 
     def _build_kpis(self) -> tk.Frame:
@@ -173,6 +176,17 @@ class LiveView(tk.Frame):
                                        initialdir=self.var_out_dir.get() or None)
         if path:
             self.var_out_dir.set(path)
+
+    def _open_data_dir(self) -> None:
+        path = self.var_out_dir.get().strip()
+        if not path:
+            return
+        try:
+            Path(path).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.app.set_status(f"无法创建目录：{exc}", "error")
+            return
+        self.app._open_path(path)
 
     def _on_window(self, label: str) -> None:
         for text, seconds in WINDOWS:

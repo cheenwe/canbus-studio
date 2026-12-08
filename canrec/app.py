@@ -18,8 +18,8 @@ from . import APP_NAME, __version__
 from .analysis import build_events, compute_stats, export_bundle
 from .bus import REAL_INTERFACES
 from .devices import Device, detect_devices
-from .config import Config, config_dir
-from .loader import Recording, find_log_dirs, load_recording as load_log
+from .config import Config, config_dir, ensure_writable_dir, fallback_data_dir
+from .loader import Recording, batch_started_at, find_log_dirs, load_recording as load_log
 from .recorder import Recorder
 from .report import build_report
 from .resources import resource_path
@@ -51,7 +51,7 @@ class App(tk.Tk):
         configure_fonts(self.theme.mono_family, self.theme.family)
         self.theme.apply()
 
-        self.title(f"{APP_NAME} · J1939 数据采集与分析  v{version}")
+        self.title(f"{APP_NAME} · CAN 总线录制与分析  v{version}")
         self.configure(bg=PALETTE["bg"])
         self.minsize(1120, 700)
         self._restore_geometry()
@@ -290,11 +290,20 @@ class App(tk.Tk):
             return
         if not self._confirm_adapter(cfg):
             return
-        try:
-            Path(out_dir).mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            messagebox.showerror("保存目录不可用", f"无法创建目录：\n{out_dir}\n\n{exc}")
-            return
+        path, writable = ensure_writable_dir(out_dir)
+        if not writable:
+            fallback, ok = ensure_writable_dir(fallback_data_dir())
+            if not ok:
+                messagebox.showerror(
+                    "保存目录不可用",
+                    f"无法写入：\n{out_dir}\n\n程序目录可能没有写权限（例如装在 Program Files）。\n"
+                    f"备选目录也不可用：{fallback}\n\n请在「实时录制」页换一个目录。")
+                return
+            cfg["out_dir"] = str(fallback)
+            self.cfg["out_dir"] = str(fallback)
+            self.pages["live"].var_out_dir.set(str(fallback))
+            self.show_toast(f"程序目录不可写，已改存到 {fallback}", seconds=14)
+            out_dir = str(fallback)
         rec = Recorder(cfg, on_error=self._on_recorder_error)
         try:
             out = rec.start()
@@ -473,9 +482,15 @@ class App(tk.Tk):
             lb.pack(fill="both", expand=True, padx=10, pady=6)
             for d in dirs:
                 try:
-                    stamp = time.strftime("%m-%d %H:%M", time.localtime(d.stat().st_mtime))
+                    started = batch_started_at(d)
+                    stamp = (started.strftime("%m-%d %H:%M") if started
+                             else time.strftime("%m-%d %H:%M", time.localtime(d.stat().st_mtime)))
                     size = sum(f.stat().st_size for f in d.glob("messages*") if f.is_file())
-                    lb.insert("end", f"{stamp}   {size / 1048576:6.1f} MB   {d.name}")
+                    try:
+                        shown = d.relative_to(Path(self.cfg.get("out_dir") or ""))
+                    except (ValueError, OSError):
+                        shown = d
+                    lb.insert("end", f"{stamp}   {size / 1048576:6.1f} MB   {shown}")
                 except OSError:
                     lb.insert("end", d.name)
             def _open(_event=None):

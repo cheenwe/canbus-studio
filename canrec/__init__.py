@@ -1,7 +1,8 @@
 """CAN 总线录制与分析工具 —— 内部包。
 
 模块划分：
-    j1939      报文解码（PGN/SPN）
+    protocols  协议插件框架（j1939 / raw / dbc / canopen / isotp）
+    j1939      J1939 底层解码（PGN/SPN）
     config     配置持久化
     recorder   总线录制、文件写入、实时统计
     loader     录制文件读取（CSV / JSONL / BLF）
@@ -15,6 +16,6 @@
     cli        命令行批量分析
 """
 
-__version__ = "2.0.0"
-APP_NAME = "CAN 总线录制分析工具"
-APP_ID = "CANRecorder"
+__version__ = "3.0.0"
+APP_NAME = "CANBus Studio"
+APP_ID = "CANRecorder"   # 保持旧值：用户数据目录兼容，升级后仍能找到历史日志

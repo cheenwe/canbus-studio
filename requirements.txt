@@ -1,3 +1,7 @@
-# CAN 录制分析工具运行依赖
+# CANBus Studio 运行依赖
 python-can>=4.2.0,<5.0.0
 pyserial>=3.5          # serial 接口（CANable / USB-CAN 串口）必需的后端
+
+# 可选增强（不装也能用）：
+#   cantools  —— 解析复杂 DBC（内置轻量解析器已覆盖常见语法）
+#   canopen   —— 读取 EDS 对象字典（不装时 CANopen 仍可解析心跳/紧急/TPDO 字节）

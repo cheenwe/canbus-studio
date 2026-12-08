@@ -264,6 +264,18 @@ def _pgn_table(rec: Recording) -> str:
 
 
 def _params_table(rec: Recording) -> str:
+    if rec.protocol != "j1939" and rec.signal_specs:
+        rows = [
+            (html.escape(str(s.get("name") or s.get("key"))),
+             html.escape(str(s.get("key"))),
+             html.escape(str(s.get("unit") or "—")),
+             html.escape(str(s.get("kind") or "—")))
+            for s in rec.signal_specs
+        ]
+        return ("<table><thead><tr><th>信号</th><th>键名</th><th>单位</th><th>类型</th></tr></thead><tbody>"
+                + "".join(f"<tr><td>{a}</td><td>{b}</td><td>{c}</td><td>{d}</td></tr>"
+                          for a, b, c, d in rows)
+                + "</tbody></table>")
     p = rec.params
     rows = [
         ("车速 SPN84", "PGN65265", f"data[{p.speed_byte}:{p.speed_byte + 2}] 小端", "1/256 km/h"),
@@ -312,7 +324,22 @@ def build_report(rec: Recording, stats: dict, events: Sequence[Event], out_path:
     if rec.warnings:
         warnings = '<div class="warn">' + "<br>".join(html.escape(w) for w in rec.warnings) + "</div>"
 
-    meta_bits = []
+    extra_colors = ["#0D9488", "#7C3AED", "#D97706", "#0891B2"]
+    for i, (key, ts) in enumerate(list(rec.signals_t.items())[:4]):
+        if key in ("speed_kmh", "rpm") or not ts:
+            continue
+        vs = rec.signals_v.get(key, [])
+        if not vs or not all(isinstance(v, (int, float)) for v in vs[:200]):
+            continue
+        pts = decimate(ts, vs, 0.0, t1, 1400)
+        spec = next((s for s in rec.signal_specs if s.get("key") == key), {})
+        series.append({
+            "name": str(spec.get("name") or key),
+            "color": extra_colors[i % len(extra_colors)],
+            "points": pts, "axis": "right", "unit": str(spec.get("unit") or ""),
+        })
+
+    meta_bits = [f"解码协议 {html.escape(rec.protocol)}"]
     if rec.start_time:
         meta_bits.append(f"开始时间 {html.escape(rec.start_time)}")
     if rec.summary.get("interface"):

@@ -19,9 +19,10 @@ from typing import Optional
 
 from . import __version__
 from .analysis import build_events, compute_stats, export_signals_csv, resample
-from .config import Config
+from .config import Config, default_data_dir, ensure_writable_dir, program_dir
 from .j1939 import DecodeParams, decode_frame, pgn_from_id
-from .loader import load_recording
+from .loader import find_log_dirs, load_recording
+from .protocols import RawFrame, available, create
 from .recorder import Recorder
 from .report import build_report
 
@@ -135,10 +136,26 @@ def run_selftest(out_path: Optional[str] = None, with_ui: bool = False,
         assert again.get_int("overspeed_alarm") == 88
         return str(again.path)
 
+    def step_datadir():
+        # 默认目录必须是“程序目录/data”：打包后要落在 exe 旁边，
+        # 不能落到 PyInstaller 的临时解包目录 _MEIPASS 里。
+        data = default_data_dir()
+        assert data.name == "data", data
+        assert data.parent == program_dir(), (data.parent, program_dir())
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            assert data.parent == exe_dir, (data.parent, exe_dir)
+            meipass = getattr(sys, "_MEIPASS", "")
+            assert not meipass or meipass not in str(data), (data, meipass)
+        path, writable = ensure_writable_dir(work / "datadir_probe")
+        assert writable, path
+        return f"{data}{'（exe 同级）' if getattr(sys, 'frozen', False) else '（源码目录）'}"
+
     def step_record():
         cfg = {
             "interface": "virtual_sim", "channel": "sim", "bitrate": "250000",
             "out_dir": str(work / "logs"), "prefix": "sim", "max_file_mb": 0,
+            "flush_seconds": 0.5,
             "speed_byte": 1, "rpm_byte": 3, "gear_byte": 3,
             "service_brake_byte": 5, "service_brake_bit": 0,
             "parking_brake_byte": 5, "parking_brake_bit": 1, "brake_active_level": 1,
@@ -146,21 +163,45 @@ def run_selftest(out_path: Optional[str] = None, with_ui: bool = False,
         rec = Recorder(cfg)
         out = Path(rec.start())
         time.sleep(2.0)
+        # 录制中就要能读到数据：模拟界面 drain()
         drained = rec.drain(100)
+        # 录制中 CSV 应已落盘（不等 stop），这是“实时录制”的硬指标
+        live_csv = out / "messages.csv"
+        assert live_csv.is_file(), "CSV 未创建"
+        live_rows = sum(1 for _ in live_csv.open(encoding="utf-8")) - 1
+        assert live_rows > 20, f"录制中 CSV 只有 {live_rows} 行，落盘不及时"
+        live_summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        assert live_summary["status"] == "recording", live_summary.get("status")
+        assert live_summary["start_epoch"] > 1e9, live_summary.get("start_epoch")
         rec.stop()
         assert drained, "没有实时数据"
-        assert (out / "messages.csv").is_file()
         assert (out / "messages.jsonl").is_file()
         assert (out / "messages.blf").is_file()
         assert (out / "summary.json").is_file()
         summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
         assert summary["stats"]["total"] > 50, summary["stats"]
         assert summary["schema_version"] == 2
-        return f"{summary['stats']['total']} 帧 / {out.name}"
+        assert summary["status"] == "finished", summary.get("status")
+        assert summary["app_version"], "summary 缺 app_version"
+        # 目录结构：<out_dir>/<日期>/<前缀>_<开始时间>
+        assert out.parent.parent == work / "logs", out
+        assert len(out.parent.name) == 10 and out.parent.name[4] == "-", out.parent.name
+        assert out.name.startswith("sim_"), out.name
+        # 目录说明与索引
+        assert (work / "logs" / "README.txt").is_file(), "缺 README.txt"
+        index = work / "logs" / "sessions.csv"
+        assert index.is_file(), "缺 sessions.csv"
+        index_rows = index.read_text(encoding="utf-8-sig").splitlines()
+        assert len(index_rows) == 2, index_rows
+        assert "finished" in index_rows[1], index_rows[1]
+        return (f"{summary['stats']['total']} 帧 / 录制中已落盘 {live_rows} 行 / "
+                f"{out.parent.name}/{out.name}")
 
     def step_load():
-        folder = Path(work / "logs")
-        batch = sorted(folder.iterdir())[0]
+        batches = find_log_dirs(work / "logs")
+        assert batches, "find_log_dirs 没找到日期目录下的批次"
+        batch = batches[0]
+        assert batch.parent.parent == work / "logs", batch
         rec_csv = load_recording(batch / "messages.csv")
         rec_jsonl = load_recording(batch / "messages.jsonl")
         rec_blf = load_recording(batch / "messages.blf")
@@ -169,6 +210,9 @@ def run_selftest(out_path: Optional[str] = None, with_ui: bool = False,
             rec_csv.frame_total, rec_jsonl.frame_total, rec_blf.frame_total)
         assert rec_csv.speed_v, "CSV 未解析到车速"
         assert rec_blf.speed_v, "BLF 未解析到车速"
+        # 直接读目录也要能工作
+        rec_dir = load_recording(batch)
+        assert rec_dir.frame_total == rec_csv.frame_total, rec_dir.frame_total
         return f"CSV/JSONL/BLF 各 {rec_csv.frame_total} 帧，车速采样 {len(rec_csv.speed_v)}"
 
     def step_synthetic():
@@ -218,9 +262,26 @@ def run_selftest(out_path: Optional[str] = None, with_ui: bool = False,
         assert len(rows) > 15
         return f"{len(lines) - 1} 行 1Hz 信号"
 
+    def step_protocols():
+        names = {p["name"] for p in available()}
+        required = {"j1939", "raw", "dbc", "canopen", "isotp"}
+        assert required.issubset(names), required - names
+        assert create("j1939", {}).decode(
+            RawFrame(0, 0x18FEF100, True, bytes([0, 0x80, 0x25, 0, 0, 0, 0, 0]))
+        )["speed_kmh"] == 37.5
+        assert create("canopen", {}).decode(
+            RawFrame(0, 0x701, False, bytes([0x05]))
+        )["nmt_state"] == "operational"
+        uds = create("isotp", {})
+        assert uds.decode(RawFrame(0, 0x7E8, False,
+                                  bytes([0x05, 0x62, 0xF1, 0x90, 0x01, 0x02])))["uds_did"] == 0xF190
+        return f"{len(required)} 个协议插件均可加载并解码"
+
+    result.run("协议插件", step_protocols)
     result.run("J1939 解码", step_decode)
     result.run("PGN 提取", step_pgn)
     result.run("配置读写", step_config)
+    result.run("默认数据目录", step_datadir)
     result.run("仿真录制", step_record)
     result.run("三格式回读", step_load)
     result.run("设备检测与连接测试", step_devices)

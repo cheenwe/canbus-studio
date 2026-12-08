@@ -8,6 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 from .config import DEFAULTS, config_path
+from .protocols import available as available_protocols
 from .theme import PALETTE
 from .widgets import Card, ScrollableFrame
 
@@ -36,9 +37,10 @@ class SettingsView(tk.Frame):
 
         self._section_connection(host).grid(row=0, column=0, sticky="ew", pady=(0, 8))
         self._section_storage(host).grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        self._section_j1939(host).grid(row=2, column=0, sticky="ew", pady=(0, 8))
-        self._section_threshold(host).grid(row=3, column=0, sticky="ew", pady=(0, 8))
-        self._section_about(host).grid(row=4, column=0, sticky="ew")
+        self._section_protocol(host).grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self._section_j1939(host).grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        self._section_threshold(host).grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        self._section_about(host).grid(row=5, column=0, sticky="ew")
 
         bar = tk.Frame(self, bg=PALETTE["card"], highlightbackground=PALETTE["border"],
                        highlightthickness=1)
@@ -108,15 +110,56 @@ class SettingsView(tk.Frame):
         self._entry(body, "prefix", "text", 18).grid(row=1, column=1, sticky="w", pady=4)
         self._label(body, "单卷上限 (MB)").grid(row=1, column=2, sticky="w", padx=(24, 8), pady=4)
         self._entry(body, "max_file_mb", "text", 10).grid(row=1, column=3, sticky="w", pady=4)
-        tk.Label(body, text="0 表示不分卷；建议 256~1024，长时间录制按卷切分便于拷贝。",
+        self._label(body, "落盘刷新 (秒)").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+        self._entry(body, "flush_seconds", "text", 10).grid(row=2, column=1, sticky="w", pady=4)
+        tk.Label(body, text="默认 1 秒：录制过程中就把数据刷到磁盘，断电/崩溃最多丢 1 秒。",
                  font=self.app.theme.f["small"], bg=PALETTE["card"],
-                 fg=PALETTE["faint"]).grid(row=2, column=1, columnspan=3, sticky="w")
+                 fg=PALETTE["faint"]).grid(row=2, column=2, columnspan=2, sticky="w", padx=(24, 0))
+        tk.Label(body, text="默认目录：程序所在目录下的 data（exe 同级），按 日期/开始时间 分文件夹；0 表示不分卷。",
+                 font=self.app.theme.f["small"], bg=PALETTE["card"],
+                 fg=PALETTE["faint"]).grid(row=3, column=1, columnspan=3, sticky="w", pady=(2, 0))
         chk = self._entry(body, "auto_load_analysis", "bool")
-        chk.grid(row=3, column=1, sticky="w", pady=(8, 0))
+        chk.grid(row=4, column=1, sticky="w", pady=(8, 0))
         tk.Label(body, text="停止录制后自动载入分析页", font=self.app.theme.f["body"],
-                 bg=PALETTE["card"], fg=PALETTE["ink"]).grid(row=3, column=2, columnspan=2,
+                 bg=PALETTE["card"], fg=PALETTE["ink"]).grid(row=4, column=2, columnspan=2,
                                                              sticky="w", pady=(8, 0))
         return card
+
+    def _section_protocol(self, host) -> Card:
+        plugins = available_protocols()
+        options = tuple(p["name"] for p in plugins)
+        card = Card(host, title="协议插件",
+                    subtitle="录制时按所选协议解码信号；原始报文始终完整保存，可事后换口径重算")
+        body = card.body
+        body.columnconfigure(1, weight=1)
+        self._label(body, "解码协议").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        self._entry(body, "protocol", "combo", 22, options).grid(
+            row=0, column=1, sticky="w", pady=4)
+        tk.Label(body, text=" | ".join(f"{p['name']}: {p['description']}" for p in plugins),
+                 font=self.app.theme.f["small"], bg=PALETTE["card"], fg=PALETTE["faint"],
+                 wraplength=1000, justify="left").grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(2, 8))
+
+        for row, (key, label, pattern) in enumerate((
+            ("dbc_path", "DBC 文件/目录", "*.dbc"),
+            ("canopen_eds", "EDS 文件", "*.eds"),
+        ), start=2):
+            self._label(body, label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+            holder = tk.Frame(body, bg=PALETTE["card"])
+            holder.grid(row=row, column=1, columnspan=3, sticky="ew", pady=4)
+            holder.columnconfigure(0, weight=1)
+            self._entry(holder, key, "text", 58).grid(row=0, column=0, sticky="ew")
+            ttk.Button(holder, text="浏览…",
+                       command=lambda k=key, p=pattern: self._choose_file(k, p)).grid(
+                row=0, column=1, padx=8)
+        self._label(body, "多帧超时 (秒)").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
+        self._entry(body, "isotp_timeout", "text", 10).grid(row=4, column=1, sticky="w", pady=4)
+        return card
+
+    def _choose_file(self, key: str, pattern: str) -> None:
+        path = filedialog.askopenfilename(title="选择文件", filetypes=[(pattern, pattern)])
+        if path:
+            self.vars[key].set(path)
 
     def _section_j1939(self, host) -> Card:
         card = Card(host, title="J1939 解析参数",
@@ -161,6 +204,15 @@ class SettingsView(tk.Frame):
                                           padx=(0, 8), pady=4)
             self._entry(body, key, "text", width).grid(
                 row=row, column=col * 2 + 1, sticky="w", padx=(0, 40), pady=4)
+        self._label(body, "通用事件规则 (JSON)").grid(row=2, column=0, sticky="w",
+                                                      padx=(0, 8), pady=4)
+        self._entry(body, "event_rules", "text", 86).grid(
+            row=2, column=1, columnspan=3, sticky="ew", pady=4)
+        tk.Label(body, text='例：[{"signal":"rpm","op":">=","value":3000,"label":"高转速","duration_s":2}]'
+                            "　signal 可为任意协议解析出的信号名；留空 [] 表示只用内置规则。",
+                 font=self.app.theme.f["small"], bg=PALETTE["card"], fg=PALETTE["faint"],
+                 wraplength=1000, justify="left").grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
         return card
 
     def _section_about(self, host) -> Card:
@@ -247,6 +299,12 @@ class SettingsView(tk.Frame):
             return "overspeed_warn", "阈值必须是数字"
         if warn < 0 or alarm <= 0 or harsh <= 0 or idle <= 0:
             return "overspeed_warn", "阈值必须大于 0"
+        try:
+            flush = float(self.vars["flush_seconds"].get())
+        except (TypeError, ValueError):
+            return "flush_seconds", "落盘刷新必须是数字"
+        if not (0.2 <= flush <= 60):
+            return "flush_seconds", "落盘刷新需在 0.2~60 秒之间"
         if warn > alarm:
             return "overspeed_warn", "超速预警值不能大于告警值"
         if not self.vars["prefix"].get().strip():
@@ -270,7 +328,8 @@ class SettingsView(tk.Frame):
                         "service_brake_byte", "service_brake_bit",
                         "parking_brake_byte", "parking_brake_bit", "brake_active_level"):
                 value = int(float(value))
-            elif name in ("overspeed_warn", "overspeed_alarm", "harsh_brake_ms2", "idle_seconds"):
+            elif name in ("overspeed_warn", "overspeed_alarm", "harsh_brake_ms2",
+                          "idle_seconds", "flush_seconds"):
                 value = float(value)
             cfg[name] = value
         try:

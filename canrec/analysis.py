@@ -156,6 +156,63 @@ def _segments_from_states(t: Sequence[float], flag: Sequence[bool]) -> list[tupl
     return spans
 
 
+def parse_event_rules(cfg: dict) -> list[dict]:
+    """读取通用事件规则。支持 JSON 字符串或列表。
+
+    规则格式：{"signal": "speed_kmh", "op": ">=", "value": 80,
+              "label": "超速", "duration_s": 3, "color": "#EA580C"}
+    """
+    raw = cfg.get("event_rules", "[]")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except (ValueError, TypeError):
+            return []
+    return [r for r in raw if isinstance(r, dict) and r.get("signal")] if isinstance(raw, list) else []
+
+
+_OPS = {
+    ">=": lambda a, b: a >= b, ">": lambda a, b: a > b,
+    "<=": lambda a, b: a <= b, "<": lambda a, b: a < b,
+    "==": lambda a, b: a == b, "!=": lambda a, b: a != b,
+    "contains": lambda a, b: str(b) in str(a),
+}
+
+
+def build_generic_events(rec: Recording, rules: list[dict]) -> list[Event]:
+    """按任意信号规则识别事件（协议无关）。"""
+    out: list[Event] = []
+    for rule in rules:
+        key = str(rule.get("signal", ""))
+        ts, vs = rec.signals_t.get(key), rec.signals_v.get(key)
+        if not ts or not vs:
+            continue
+        op = _OPS.get(str(rule.get("op", ">=")), _OPS[">="])
+        try:
+            target = float(rule.get("value", 0))
+        except (TypeError, ValueError):
+            target = rule.get("value", 0)
+        try:
+            flags = [bool(op(v, target)) for v in vs]
+        except (TypeError, ValueError):
+            continue
+        min_s = max(0.0, float(rule.get("duration_s", 0) or 0))
+        for t0, t1 in _segments_from_states(ts, flags):
+            if t1 - t0 < min_s:
+                continue
+            lo = bisect.bisect_left(ts, t0)
+            hi = bisect.bisect_right(ts, t1)
+            nums = [v for v in vs[lo:hi] if isinstance(v, (int, float))]
+            peak = max(nums) if nums else None
+            out.append(Event(
+                str(rule.get("kind") or f"rule_{key}"),
+                str(rule.get("label") or f"{key} {rule.get('op', '>=')} {target}"),
+                t0, t1, peak,
+                f"持续 {format_duration(t1 - t0)}" + (f" · 峰值 {peak:g}" if peak is not None else ""),
+            ))
+    return out
+
+
 def build_events(rec: Recording, cfg: dict) -> list[Event]:
     """识别倒挡 / 超速 / 急刹 / 长怠速四类事件。"""
     events: list[Event] = []
@@ -223,6 +280,7 @@ def build_events(rec: Recording, cfg: dict) -> list[Event]:
                 events.append(Event("idle", "长怠速", t0, t1, None,
                                     f"静止 {format_duration(t1 - t0)}"))
 
+    events.extend(build_generic_events(rec, parse_event_rules(cfg)))
     events.sort(key=lambda e: e.start)
     return events
 
@@ -319,19 +377,42 @@ def resample(rec: Recording, hz: float = 1.0) -> list[tuple[float, Optional[floa
     return rows
 
 
+def resample_generic(rec: Recording, hz: float = 1.0) -> dict[str, list]:
+    """按固定频率重采样任意协议信号（取最近的前一个值）。"""
+    if rec.duration <= 0:
+        return {}
+    n = int(rec.duration * hz) + 1
+    out: dict[str, list] = {}
+    for key, ts in rec.signals_t.items():
+        vs = rec.signals_v.get(key, [])
+        if not ts or not vs:
+            continue
+        series = []
+        for i in range(n):
+            t = i / hz
+            k = bisect.bisect_right(ts, t) - 1
+            series.append(vs[max(0, k)] if k >= 0 else None)
+        out[key] = series
+    return out
+
+
 def export_signals_csv(rec: Recording, path: str | Path, hz: float = 1.0) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    generic = resample_generic(rec, hz)
+    extra = [k for k in generic if k not in (
+        "speed_kmh", "rpm", "gear", "service_brake", "parking_brake")]
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["t_seconds", "time", "speed_kmh", "rpm", "gear", "service_brake", "parking_brake"])
-        for t, speed, rpm, gear, sb, pb in resample(rec, hz):
+        writer.writerow(["t_seconds", "time", "speed_kmh", "rpm", "gear",
+                         "service_brake", "parking_brake"] + extra)
+        for i, (t, speed, rpm, gear, sb, pb) in enumerate(resample(rec, hz)):
             writer.writerow([
                 f"{t:.3f}", format_clock(t),
                 "" if speed is None else f"{speed:.2f}",
                 "" if rpm is None else f"{rpm:.1f}",
                 gear or "", sb, pb,
-            ])
+            ] + ["" if generic[k][i] is None else generic[k][i] for k in extra])
     return path
 
 

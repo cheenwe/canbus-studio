@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller 打包配置（本地 build.bat 与 GitHub Actions 共用）。
 
-产出：dist/CAN总线录制工具.exe
+产出：dist/CANBusStudio.exe
 * 单文件，双击即用，无需安装 Python；
 * 已内置 assets/app.ico 与 assets/logo.png；
 * python-can 的后端是运行时动态加载的，必须整包收集，否则 exe 里打不开接口。
@@ -81,7 +81,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="CAN总线录制工具",
+    name="CANBusStudio",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

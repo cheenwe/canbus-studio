@@ -18,20 +18,24 @@ import csv
 import json
 import math
 import os
+import shutil
 import threading
 import time
 from collections import deque
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from . import __version__
 from .bus import open_bus
+from .config import default_data_dir
 from .j1939 import (
     DecodeParams,
     GEAR_CODES_EXT,
-    decode_frame,
+    decode_frame as decode_j1939_frame,
     gear_text,
     pgn_from_id,
 )
+from .protocols import RawFrame, create as create_protocol
 
 try:  # 允许无 python-can 的环境下仍能启动界面查看历史数据
     import can
@@ -42,11 +46,17 @@ FIELDS = [
     "seq", "timestamp", "monotonic", "channel", "can_id_hex", "can_id_dec",
     "is_extended", "is_remote", "dlc", "data_hex", "pgn", "pgn_hex",
     "speed_kmh", "rpm", "gear", "gear_text", "gear_raw",
-    "service_brake", "parking_brake", "source",
+    "service_brake", "parking_brake", "source", "signals",
 ]
 
 # 界面表格使用的紧凑行：(相对时间, CAN ID, PGN, DLC, 数据, 车速, 转速, 挡位, 脚刹, 手刹)
 UiRow = tuple
+
+# sessions.csv 的列（数据根目录下的录制索引）
+SESSION_FIELDS = [
+    "started_at", "ended_at", "duration_s", "frames", "prefix",
+    "interface", "channel", "bitrate", "folder", "status", "size_mb",
+]
 
 
 # --------------------------------------------------------------------------- 仿真数据
@@ -179,6 +189,10 @@ class Recorder:
     def __init__(self, cfg: Mapping[str, Any], on_error: Optional[Callable[[str], None]] = None):
         self.cfg = dict(cfg)
         self.params = DecodeParams.from_config(self.cfg)
+        self.protocol_name = str(self.cfg.get("protocol") or "j1939")
+        self.plugin = create_protocol(self.protocol_name, self.cfg)
+        self.protocol_name = self.plugin.name
+        self.signal_specs = [s.to_dict() for s in self.plugin.signal_specs()]
         self.on_error = on_error
 
         self.running = False
@@ -188,10 +202,21 @@ class Recorder:
 
         self.t0 = 0.0
         self.started_at = ""
+        self.started_dt: Optional[datetime] = None
+        self.start_epoch = 0.0
+        self.base_dir: Optional[str] = None
         self.seq = 0
         self._part_index = 0
         self._rows_in_part = 0
         self._max_bytes = max(0, int(self.cfg.get("max_file_mb") or 0)) * 1024 * 1024
+        # 实时落盘：每秒把缓冲刷到系统，每 10 秒 fsync 一次，进程崩溃/断电也尽量少丢
+        self._flush_seconds = max(0.2, float(self.cfg.get("flush_seconds", 1.0) or 1.0))
+        self._fsync_seconds = 10.0
+        self._last_flush = 0.0
+        self._last_fsync = 0.0
+        # 录制中定期刷新 summary.json，进程被杀也能看到大致进度
+        self._summary_seconds = 5.0
+        self._last_summary = 0.0
 
         self._csv_file = None
         self._csv_writer = None
@@ -213,12 +238,14 @@ class Recorder:
             "gear_n": 0, "gear_counts": {},
             "service_brake_on": 0, "parking_brake_on": 0,
             "service_brake_events": 0, "parking_brake_events": 0,
+            "signal_counts": {},
         }
         self.pgn_counts: dict[int, int] = {}
         self.latest = {
             "speed_kmh": None, "rpm": None, "gear": None,
             "service_brake": None, "parking_brake": None,
         }
+        self.latest_signals: dict[str, Any] = {}
         self._ui_buf: deque = deque(maxlen=8000)
         self._rates: deque = deque(maxlen=4000)   # (时间, 位数)
         self._prev_brake = {"service_brake": None, "parking_brake": None}
@@ -238,6 +265,7 @@ class Recorder:
         self._csv_file = open(self._csv_path, "w", newline="", encoding="utf-8-sig")
         self._csv_writer = csv.writer(self._csv_file)
         self._csv_writer.writerow(FIELDS)
+        self._csv_file.flush()          # 表头立刻可见，录制中也能被别的程序读
         self._jsonl_file = open(self._jsonl_path, "w", encoding="utf-8")
         self._blf_writer = None
         if can is not None:
@@ -246,12 +274,19 @@ class Recorder:
             except Exception:
                 self._blf_writer = None
         self.parts.append(os.path.basename(self._csv_path))
+        now = time.time()
+        self._last_flush = now
+        self._last_fsync = now
 
     def _close_part(self) -> None:
         for fh in (self._csv_file, self._jsonl_file):
             try:
                 if fh:
                     fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
                     fh.close()
             except Exception:
                 pass
@@ -263,6 +298,48 @@ class Recorder:
             except Exception:
                 pass
             self._blf_writer = None
+
+    def _flush_buffers(self, now: Optional[float] = None, force: bool = False) -> None:
+        """把 CSV/JSONL 缓冲刷到磁盘，保证“边录边能看到数据”。"""
+        now = time.time() if now is None else now
+        if not force and now - self._last_flush < self._flush_seconds:
+            return
+        for fh in (self._csv_file, self._jsonl_file):
+            try:
+                if fh:
+                    fh.flush()
+            except Exception:
+                pass
+        self._last_flush = now
+        if self._fsync_seconds <= 0:
+            return
+        if force or now - self._last_fsync >= self._fsync_seconds:
+            for fh in (self._csv_file, self._jsonl_file):
+                try:
+                    if fh:
+                        os.fsync(fh.fileno())
+                except Exception:
+                    pass
+            self._last_fsync = now
+
+    def _maybe_write_summary(self, now: Optional[float] = None) -> None:
+        """录制中每 ``_summary_seconds`` 刷新一次 summary.json。
+
+        只在开始/结束各写一次的话，崩溃后看到的 ``stats.total`` 永远是 0，
+        现场排查会误以为一帧都没收到。
+        """
+        now = time.time() if now is None else now
+        if now - self._last_summary < self._summary_seconds:
+            return
+        self._last_summary = now
+        try:
+            self.write_summary(status="recording")
+        except Exception:  # noqa: BLE001 - 刷新失败不能影响录制
+            pass
+        try:
+            self._update_sessions("recording")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _maybe_rotate(self) -> None:
         if not self._max_bytes or not self._csv_path:
@@ -295,13 +372,24 @@ class Recorder:
         cid = int(msg.arbitration_id)
         ext = bool(getattr(msg, "is_extended_id", True))
         remote = bool(getattr(msg, "is_remote_frame", False))
-        pgn = pgn_from_id(cid, ext)
-        sig = decode_frame(cid, data, ext, self.params)
         now = time.time()
+        raw_frame = RawFrame(now, cid, ext, data, remote,
+                             str(getattr(msg, "channel", "") or ""))
+        try:
+            sig = self.plugin.decode(raw_frame)
+        except Exception:
+            sig = {}
+        if self.protocol_name == "j1939":
+            # 保留 J1939 专有列的完整行为（gear_raw / gear_text 等）
+            dec = decode_j1939_frame(cid, data, ext, self.params)
+            pgn = dec.get("pgn") if "pgn" in dec else pgn_from_id(cid, ext)
+        else:
+            dec = {}
+            pgn = sig.get("pgn")
         rel = now - self.t0
         self.seq += 1
 
-        gear = sig["gear"]
+        gear = dec.get("gear")
         row = {
             "seq": self.seq,
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
@@ -315,14 +403,15 @@ class Recorder:
             "data_hex": data.hex().upper(),
             "pgn": pgn if pgn is not None else "",
             "pgn_hex": f"{pgn:04X}" if pgn is not None else "",
-            "speed_kmh": "" if sig["speed_kmh"] is None else sig["speed_kmh"],
-            "rpm": "" if sig["rpm"] is None else sig["rpm"],
+            "speed_kmh": "" if dec.get("speed_kmh") is None else dec["speed_kmh"],
+            "rpm": "" if dec.get("rpm") is None else dec["rpm"],
             "gear": gear or "",
             "gear_text": gear_text(gear) if gear else "",
-            "gear_raw": "" if sig["gear_raw"] is None else sig["gear_raw"],
-            "service_brake": "" if sig["service_brake"] is None else sig["service_brake"],
-            "parking_brake": "" if sig["parking_brake"] is None else sig["parking_brake"],
+            "gear_raw": "" if dec.get("gear_raw") is None else dec["gear_raw"],
+            "service_brake": "" if dec.get("service_brake") is None else dec["service_brake"],
+            "parking_brake": "" if dec.get("parking_brake") is None else dec["parking_brake"],
             "source": "sim" if self.cfg.get("interface") == "virtual_sim" else "bus",
+            "signals": json.dumps(sig, ensure_ascii=False, separators=(",", ":")),
         }
 
         # ---- 统计 ----
@@ -363,6 +452,11 @@ class Recorder:
                     if self._prev_brake[key] == 0 and val == 1:
                         st[f"{key}_events"] += 1
                     self._prev_brake[key] = val
+            for key, value in sig.items():
+                if value is None:
+                    continue
+                self.latest_signals[key] = value
+                st["signal_counts"][key] = st["signal_counts"].get(key, 0) + 1
             self._rates.append((now, bits))
 
         # ---- 落盘 ----
@@ -373,9 +467,10 @@ class Recorder:
                 self._blf_writer.on_message_received(msg)
             except Exception:
                 self._blf_writer = None
+        self._flush_buffers(now)
+        self._maybe_write_summary(now)
         self._rows_in_part += 1
         self._last_row = row
-
         self._ui_buf.append((
             rel, row["can_id_hex"], row["pgn_hex"], row["dlc"], row["data_hex"],
             row["speed_kmh"], row["rpm"], row["gear"], row["service_brake"], row["parking_brake"],
@@ -410,12 +505,29 @@ class Recorder:
     def start(self) -> str:
         if self.running:
             return self.out_dir or ""
-        base = str(self.cfg.get("out_dir") or os.getcwd())
+        base = str(self.cfg.get("out_dir") or default_data_dir())
+        self.base_dir = base
         prefix = (str(self.cfg.get("prefix") or "canlog")).strip() or "canlog"
         safe_prefix = "".join(c for c in prefix if c not in '\\/:*?"<>|').strip() or "canlog"
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.out_dir = os.path.join(base, f"{safe_prefix}_{stamp}")
-        os.makedirs(self.out_dir, exist_ok=True)
+
+        now = datetime.now()
+        self.started_dt = now
+        self.started_at = now.strftime("%Y-%m-%d %H:%M:%S")
+        self.start_epoch = now.timestamp()
+        day_dir = os.path.join(base, now.strftime("%Y-%m-%d"))
+        stem = f"{safe_prefix}_{now.strftime('%Y%m%d_%H%M%S')}"
+        out_dir = os.path.join(day_dir, stem)
+        suffix = 2
+        while os.path.exists(out_dir):
+            out_dir = os.path.join(day_dir, f"{stem}_{suffix}")
+            suffix += 1
+        self.out_dir = out_dir
+        os.makedirs(self.out_dir, exist_ok=False)
+        # 目录说明只在缺失时补写：data 目录可能是安装包/版本库预先建好的，
+        # 那时也该有一份说明
+        if not os.path.isfile(os.path.join(base, "README.txt")):
+            self._write_readme(base)
+
         self.parts = []
         self._open_part(1)
 
@@ -423,19 +535,19 @@ class Recorder:
             self.bus = self._make_bus()
         except Exception:
             self._close_part()
-            try:
-                if os.path.isdir(self.out_dir) and not os.listdir(self.out_dir):
-                    os.rmdir(self.out_dir)
-            except OSError:
-                pass
+            shutil.rmtree(self.out_dir, ignore_errors=True)
             self.out_dir = None
             raise
-        self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         self.t0 = time.time()
         self._stop_event.clear()
         self.running = True
         self._thread = threading.Thread(target=self._rx_loop, name="can-rx", daemon=True)
         self._thread.start()
+        # 先落一份 summary：即使程序崩溃/断电，也能从开始时间、口径追溯这次录制
+        self._last_summary = time.time()
+        self.write_summary(status="recording")
+        self._update_sessions("recording")
         return self.out_dir
 
     def stop(self) -> str:
@@ -453,8 +565,85 @@ class Recorder:
             pass
         self._close_part()
         self.ended_elapsed = (time.time() - self.t0) if self.t0 else 0.0
-        self.write_summary()
+        self.write_summary(status="finished")
+        self._update_sessions("finished")
         return self.out_dir or ""
+
+    def _write_readme(self, base: str) -> None:
+        path = os.path.join(base, "README.txt")
+        if os.path.exists(path):
+            return
+        text = (
+            "CAN 录制数据目录\n"
+            "================\n\n"
+            "目录结构：\n"
+            "  <日期>/<前缀>_<开始时间>/    每次录制一个批次\n"
+            "    messages.csv               人读 / Excel\n"
+            "    messages.jsonl             每行一条 JSON，程序解析首选\n"
+            "    messages.blf               CANoe / CANalyzer 可回放\n"
+            "    summary.json               开始时间、解析口径、统计\n"
+            "    messages_part002.*         超过单卷上限后的分卷\n\n"
+            "  sessions.csv                 所有批次的索引（按开始时间排序）\n\n"
+            "目录名里的时间就是录制开始时间；summary.json 里还有 start_epoch。\n"
+        )
+        try:
+            with open(path, "w", encoding="utf-8-sig") as fh:
+                fh.write(text)
+        except OSError:
+            pass
+
+    def _update_sessions(self, status: str) -> None:
+        """维护数据根目录下的 sessions.csv 索引，按开始时间记录每次录制。"""
+        if not self.out_dir or not self.base_dir:
+            return
+        index_path = os.path.join(self.base_dir, "sessions.csv")
+        folder = os.path.relpath(self.out_dir, self.base_dir).replace("\\", "/")
+        rows: list[dict] = []
+        try:
+            if os.path.isfile(index_path):
+                with open(index_path, "r", encoding="utf-8-sig", newline="") as fh:
+                    rows = [r for r in csv.DictReader(fh) if r.get("folder")]
+        except OSError:
+            rows = []
+        rows = [r for r in rows if r.get("folder") != folder]
+
+        size = 0
+        try:
+            for name in os.listdir(self.out_dir):
+                full = os.path.join(self.out_dir, name)
+                if os.path.isfile(full):
+                    size += os.path.getsize(full)
+        except OSError:
+            pass
+        duration = (self.ended_elapsed if status != "recording"
+                    else (time.time() - self.t0 if self.t0 else 0.0))
+        rows.append({
+            "started_at": self.started_at,
+            "ended_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S") if status != "recording" else "",
+            "duration_s": f"{duration:.1f}",
+            "frames": int(self.stats.get("total", 0)),
+            "prefix": self.cfg.get("prefix", ""),
+            "interface": self.cfg.get("interface", ""),
+            "channel": self.cfg.get("channel", ""),
+            "bitrate": int(float(self.cfg.get("bitrate", 250000) or 250000)),
+            "folder": folder,
+            "status": status,
+            "size_mb": f"{size / 1048576:.2f}",
+        })
+        rows.sort(key=lambda r: str(r.get("started_at", "")))
+        tmp = index_path + ".tmp"
+        try:
+            with open(tmp, "w", newline="", encoding="utf-8-sig") as fh:
+                writer = csv.DictWriter(fh, fieldnames=SESSION_FIELDS, extrasaction="ignore")
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({k: row.get(k, "") for k in SESSION_FIELDS})
+            os.replace(tmp, index_path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------ 取数
     def drain(self, limit: int = 400) -> list[UiRow]:
@@ -484,6 +673,7 @@ class Recorder:
             st = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.stats.items()}
             pgn_counts = dict(self.pgn_counts)
             latest = dict(self.latest)
+            signals_latest = dict(self.latest_signals)
         bitrate = max(1, int(float(self.cfg.get("bitrate", 250000) or 250000)))
         size = 0
         for path in (self._csv_path, self._jsonl_path, self._blf_path):
@@ -495,6 +685,7 @@ class Recorder:
             "stats": st,
             "pgn_counts": pgn_counts,
             "latest": latest,
+            "signals": signals_latest,
             "fps": fps,
             "load": min(100.0, bits * 1.0 / bitrate * 100.0),
             "elapsed": (time.time() - self.t0) if self.running else self.ended_elapsed,
@@ -507,28 +698,46 @@ class Recorder:
         }
 
     # ------------------------------------------------------------------ 汇总
-    def write_summary(self) -> Optional[str]:
+    def write_summary(self, status: str = "finished") -> Optional[str]:
         if not self.out_dir:
             return None
         with self._lock:
             stats = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.stats.items()}
             pgn_counts = dict(self.pgn_counts)
         end = datetime.now()
-        duration = max(0.0, time.time() - self.t0) if self.t0 else 0.0
+        if status == "finished":
+            duration = self.ended_elapsed
+        elif self.running:
+            duration = max(0.0, time.time() - self.t0) if self.t0 else 0.0
+        else:
+            duration = self.ended_elapsed
         stats["duration_s"] = round(duration, 3)
         stats["avg_speed"] = round(stats["speed_sum"] / stats["speed_n"], 3) if stats["speed_n"] else None
         stats["avg_rpm"] = round(stats["rpm_sum"] / stats["rpm_n"], 3) if stats["rpm_n"] else None
         data = {
             "schema_version": 2,
             "app": "CANRecorder",
+            "app_version": __version__,
+            "status": status,
             "started_at": self.started_at,
-            "ended_at": end.strftime("%Y-%m-%d %H:%M:%S"),
+            "start_epoch": round(self.start_epoch, 3),
+            "ended_at": end.strftime("%Y-%m-%d %H:%M:%S") if status == "finished" else "",
             "duration_s": round(duration, 3),
             "interface": self.cfg.get("interface"),
             "channel": self.cfg.get("channel"),
             "bitrate": int(float(self.cfg.get("bitrate", 250000) or 250000)),
             "prefix": self.cfg.get("prefix"),
             "j1939": dict(self.params.to_dict(), gear_codes_ext=GEAR_CODES_EXT),
+            "protocol": self.protocol_name,
+            "protocol_config": {
+                k: self.cfg[k] for k in (
+                    "protocol", "dbc_path", "canopen_eds", "isotp_timeout",
+                    "speed_byte", "rpm_byte", "gear_byte",
+                    "service_brake_byte", "service_brake_bit",
+                    "parking_brake_byte", "parking_brake_bit", "brake_active_level",
+                ) if k in self.cfg
+            },
+            "signal_schema": self.signal_specs,
             "stats": stats,
             "pgn_counts": {str(k): v for k, v in sorted(pgn_counts.items())},
             "files": {
@@ -541,6 +750,16 @@ class Recorder:
             "error": self.error,
         }
         path = os.path.join(self.out_dir, "summary.json")
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, path)
+        except OSError:
+            return None
         return path

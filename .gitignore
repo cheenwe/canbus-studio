@@ -14,9 +14,11 @@ release_stage/
 
 # 生成的日志数据与自检产物
 can_logs/
+data/
 *.blf
 *.jsonl
 summary.json
+sessions.csv
 selftest*.json
 SHA256SUMS.txt
 CANRecorder_windows.zip

@@ -18,13 +18,47 @@ from typing import Any
 from . import APP_ID
 
 
-def _default_log_dir() -> str:
-    home = Path.home()
-    for name in ("Documents", "文档"):
-        candidate = home / name
-        if candidate.is_dir():
-            return str(candidate / "CANRecorderLogs")
-    return str(home / "CANRecorderLogs")
+# v2.0.0 及以前的默认目录，用于一次性迁移
+OLD_DEFAULT_LOG_DIR = str(Path.home() / "Documents" / "CANRecorderLogs")
+
+
+def program_dir() -> Path:
+    """程序所在目录：打包后是 exe 目录，源码运行时是项目根目录。"""
+    if getattr(sys, "frozen", False):
+        try:
+            return Path(sys.executable).resolve().parent
+        except OSError:
+            pass
+    return Path(__file__).resolve().parent.parent
+
+
+def default_data_dir() -> Path:
+    """默认数据目录：<程序目录>/data。"""
+    return program_dir() / "data"
+
+
+def fallback_data_dir() -> Path:
+    """程序目录不可写时（如装在 Program Files）的备选目录。"""
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / APP_ID / "data"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_ID / "data"
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / APP_ID / "data"
+
+
+def ensure_writable_dir(path: str | Path) -> tuple[Path, bool]:
+    """创建目录并做一次写测试，返回 (路径, 是否可写)。"""
+    target = Path(path).expanduser()
+    probe = target / ".canrec_write_test"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return target, True
+    except OSError:
+        return target, False
 
 
 def config_dir() -> Path:
@@ -52,9 +86,15 @@ DEFAULTS: dict[str, Any] = {
     "bitrate": "250000",
     "serial_baud": "115200",
     # 存储
-    "out_dir": _default_log_dir(),
+    "out_dir": str(default_data_dir()),
     "prefix": "canlog",
     "max_file_mb": 256,          # 单卷上限，0 = 不分卷
+    "flush_seconds": 1.0,        # 录制中每隔多久把缓冲刷到磁盘
+    # 协议插件
+    "protocol": "j1939",         # j1939 / raw / dbc / canopen / isotp
+    "dbc_path": "",              # DBC 文件或目录（dbc 插件用）
+    "canopen_eds": "",           # EDS 文件路径（canopen 插件用）
+    "isotp_timeout": 2.0,        # 多帧重组超时（秒）
     # J1939 解析
     "speed_byte": 1,
     "rpm_byte": 3,
@@ -69,6 +109,7 @@ DEFAULTS: dict[str, Any] = {
     "overspeed_alarm": 80.0,
     "harsh_brake_ms2": 3.0,
     "idle_seconds": 60.0,
+    "event_rules": "[]",         # 通用事件规则 JSON，见 analysis.parse_event_rules
     # 界面
     "window": "1400x900",
     "auto_load_analysis": True,
@@ -84,6 +125,10 @@ class Config(dict):
         self.path = path or config_path()
         if data:
             self.update({k: v for k, v in data.items() if k in DEFAULTS or k.startswith("_")})
+        # 老版本默认存在“文档/CANRecorderLogs”，v2.1 起改为程序目录下的 data
+        current = str(self.get("out_dir") or "")
+        if not current or current == OLD_DEFAULT_LOG_DIR:
+            self["out_dir"] = str(default_data_dir())
 
     # ---- 读取 ----
     @classmethod

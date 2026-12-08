@@ -46,7 +46,7 @@ jobs:
       - name: Verify exe exists
         shell: pwsh
         run: |
-          $exe = "dist/CAN总线录制工具.exe"
+          $exe = "dist/CANBusStudio.exe"
           if (-not (Test-Path $exe)) { Write-Error "exe 未生成"; exit 1 }
           $size = [math]::Round((Get-Item $exe).Length / 1MB, 1)
           Write-Host "exe 已生成: $exe ($size MB)"
@@ -55,7 +55,7 @@ jobs:
       - name: Self-test the packaged exe
         shell: pwsh
         run: |
-          $proc = Start-Process -FilePath "dist/CAN总线录制工具.exe" `
+          $proc = Start-Process -FilePath "dist/CANBusStudio.exe" `
             -ArgumentList "--selftest","--with-ui","--out","dist/selftest.json" `
             -Wait -PassThru -NoNewWindow
           if ($proc.ExitCode -ne 0) { Write-Error "exe 自检退出码 $($proc.ExitCode)"; exit 1 }
@@ -69,17 +69,17 @@ jobs:
         run: |
           $stage = "release_stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "dist/CAN总线录制工具.exe" -Destination $stage
+          Copy-Item "dist/CANBusStudio.exe" -Destination $stage
           Copy-Item "README.md" -Destination $stage
           Copy-Item "dist/selftest.json" -Destination $stage -ErrorAction SilentlyContinue
-          Compress-Archive -Path "$stage/*" -DestinationPath "CANRecorder_windows.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "CANBusStudio_windows.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CANRecorder-windows-x64
+          name: CANBusStudio-windows-x64
           path: |
-            CANRecorder_windows.zip
+            CANBusStudio_windows.zip
             dist/selftest.json
           if-no-files-found: error
           retention-days: 30

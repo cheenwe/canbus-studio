@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .j1939 import DecodeParams, decode_frame, normalize_gear, pgn_from_id
+from .protocols import RawFrame, create as create_protocol
 
 try:
     import can
@@ -38,6 +40,7 @@ class Frame:
     sb: Optional[int] = None
     pb: Optional[int] = None
     raw_time: str = ""
+    signals: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -65,6 +68,12 @@ class Recording:
     source_format: str = "csv"
     parts: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # 通用信号（协议无关）：key -> 时间/值序列
+    protocol: str = "j1939"
+    signal_specs: list[dict] = field(default_factory=list)
+    signals_t: dict[str, list[float]] = field(default_factory=dict)
+    signals_v: dict[str, list] = field(default_factory=dict)
+    signals_latest: dict[str, object] = field(default_factory=dict)
 
     # ---- 便捷属性 ----
     @property
@@ -73,7 +82,7 @@ class Recording:
 
     @property
     def has_signals(self) -> bool:
-        return bool(self.speed_v or self.rpm_v or self.gear_points)
+        return bool(self.speed_v or self.rpm_v or self.gear_points or self.signals_v)
 
     @property
     def start_time(self) -> str:
@@ -142,22 +151,74 @@ def _blf_files(folder: Path) -> list[Path]:
     return [p for p in sorted(folder.glob("messages*.blf")) if p.is_file()]
 
 
+def _is_batch(path: Path) -> bool:
+    return ((path / "summary.json").is_file()
+            or bool(_csv_files(path)) or bool(_jsonl_files(path)))
+
+
+_BATCH_STAMP = re.compile(r"_(?P<d>\d{8})_(?P<t>\d{6})(?:_\d+)?$")
+
+
+def batch_started_at(folder: str | Path) -> Optional[datetime]:
+    """一次录制的开始时间。
+
+    优先读 ``summary.json`` 的 ``started_at``（最准），其次解析目录名里的
+    ``_YYYYmmdd_HHMMSS``，最后才退回文件修改时间——长录制的 mtime 是**结束**时间，
+    拿它当开始时间会误导人。
+    """
+    path = Path(folder)
+    started = str(_load_summary(path).get("started_at") or "").strip()
+    if started:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.strptime(started, fmt)
+            except ValueError:
+                continue
+    match = _BATCH_STAMP.search(path.name)
+    if match:
+        try:
+            return datetime.strptime(match.group("d") + match.group("t"), "%Y%m%d%H%M%S")
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
 def find_log_dirs(base: str | Path, limit: int = 30) -> list[Path]:
-    """在保存目录里找出最近的录制批次（含 summary.json 或 messages.csv）。"""
+    """找出最近的录制批次。
+
+    兼容两种布局：
+      data/<前缀>_<开始时间>/                 （v2.0）
+      data/<日期>/<前缀>_<开始时间>/           （v2.1 起）
+    """
     root = Path(base)
     if not root.is_dir():
         return []
-    dirs = []
+    found: list[Path] = []
     try:
         for child in root.iterdir():
             if not child.is_dir():
                 continue
-            if (child / "summary.json").is_file() or _csv_files(child) or _jsonl_files(child):
-                dirs.append(child)
+            if _is_batch(child):
+                found.append(child)
+                continue
+            try:
+                for sub in child.iterdir():
+                    if sub.is_dir() and _is_batch(sub):
+                        found.append(sub)
+            except OSError:
+                continue
     except OSError:
         return []
-    dirs.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
-    return dirs[:limit]
+    # 按“录制开始时间”倒序（长录制的 mtime 是结束时间，用它排会错位）
+    def _key(p: Path) -> float:
+        started = batch_started_at(p)
+        return started.timestamp() if started else 0.0
+
+    found.sort(key=_key, reverse=True)
+    return found[:limit]
 
 
 def _load_summary(folder: Path) -> dict:
@@ -189,7 +250,8 @@ class _Builder:
 
     def add(self, t: float, cid: int, pgn: Optional[int], ext: bool, data: bytes,
             speed: Optional[float], rpm: Optional[float], gear: Optional[str],
-            sb: Optional[int], pb: Optional[int], raw_time: str = "") -> None:
+            sb: Optional[int], pb: Optional[int], raw_time: str = "",
+            signals: Optional[dict] = None) -> None:
         rec = self.rec
         if t < 0:
             t = 0.0
@@ -204,7 +266,8 @@ class _Builder:
             rec.pgn_counts[pgn] = rec.pgn_counts.get(pgn, 0) + 1
         if len(rec.frames) < self.max_frames:
             rec.frames.append(Frame(t, cid, pgn, ext, len(data), data,
-                                    speed, rpm, gear, sb, pb, raw_time))
+                                    speed, rpm, gear, sb, pb, raw_time,
+                                    dict(signals or {})))
         elif not rec.truncated:
             rec.truncated = True
 
@@ -221,6 +284,13 @@ class _Builder:
                 rec.gear_points.append((t, gear))
         self._step_span("sb", sb, t)
         self._step_span("pb", pb, t)
+        if signals:
+            for key, value in signals.items():
+                if value is None:
+                    continue
+                rec.signals_latest[key] = value
+                rec.signals_t.setdefault(key, []).append(t)
+                rec.signals_v.setdefault(key, []).append(value)
         self._prev_t = t
 
     def _step_span(self, which: str, value: Optional[int], t: float) -> None:
@@ -249,7 +319,30 @@ class _Builder:
             self.rec.parking_spans.append((self._pb_t0, end))
 
 
-def _iter_csv(path: Path, params: DecodeParams) -> Iterable[tuple]:
+def _row_signals(row, sig_idx, plugin, t: float, cid: int, ext: bool, data: bytes) -> dict:
+    """从行的 signals 列读取通用信号；老文件则按当前协议插件重新解码。"""
+    raw = None
+    if sig_idx is not None:
+        if isinstance(row, dict):
+            raw = row.get(sig_idx)
+        elif isinstance(sig_idx, int) and sig_idx < len(row):
+            raw = row[sig_idx]
+    if raw:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    if plugin is not None and plugin.name != "j1939" and data:
+        try:
+            return plugin.decode(RawFrame(t, cid, ext, data))
+        except Exception:
+            pass
+    return {}
+
+
+def _iter_csv(path: Path, params: DecodeParams, plugin=None) -> Iterable[tuple]:
     with open(path, "r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.reader(fh)
         try:
@@ -270,6 +363,7 @@ def _iter_csv(path: Path, params: DecodeParams) -> Iterable[tuple]:
         data_idx = idx.get("data_hex")
         sb_idx = idx.get("service_brake")
         pb_idx = idx.get("parking_brake")
+        sig_idx = idx.get("signals")
         base_ts = None
 
         for row in reader:
@@ -320,10 +414,11 @@ def _iter_csv(path: Path, params: DecodeParams) -> Iterable[tuple]:
                         pb = sig["parking_brake"]
             except (ValueError, IndexError):
                 continue
-            yield (t, cid, pgn, ext, data, speed, rpm, gear, sb, pb, raw_time)
+            signals = _row_signals(row, sig_idx, plugin, t, cid, ext, data)
+            yield (t, cid, pgn, ext, data, speed, rpm, gear, sb, pb, raw_time, signals)
 
 
-def _iter_jsonl(path: Path, params: DecodeParams) -> Iterable[tuple]:
+def _iter_jsonl(path: Path, params: DecodeParams, plugin=None) -> Iterable[tuple]:
     base_ts: Optional[float] = None
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -370,10 +465,12 @@ def _iter_jsonl(path: Path, params: DecodeParams) -> Iterable[tuple]:
                     pb = sig["parking_brake"] if pb is None else pb
             except (ValueError, TypeError):
                 continue
-            yield (t, cid, pgn, ext, data, speed, rpm, gear, sb, pb, str(row.get("timestamp", "")))
+            signals = _row_signals(row, "signals", plugin, t, cid, ext, data)
+            yield (t, cid, pgn, ext, data, speed, rpm, gear, sb, pb,
+                   str(row.get("timestamp", "")), signals)
 
 
-def _iter_blf(path: Path, params: DecodeParams) -> Iterable[tuple]:
+def _iter_blf(path: Path, params: DecodeParams, plugin=None) -> Iterable[tuple]:
     if can is None:
         raise RuntimeError("读取 BLF 需要 python-can，请先 pip install python-can")
     base = None
@@ -387,8 +484,14 @@ def _iter_blf(path: Path, params: DecodeParams) -> Iterable[tuple]:
             ext = bool(getattr(msg, "is_extended_id", True))
             data = bytes(getattr(msg, "data", b"") or b"")
             sig = decode_frame(cid, data, ext, params)
+            generic = {}
+            if plugin is not None and plugin.name != "j1939":
+                try:
+                    generic = plugin.decode(RawFrame(t, cid, ext, data))
+                except Exception:
+                    generic = {}
             yield (t, cid, pgn_from_id(cid, ext), ext, data, sig["speed_kmh"], sig["rpm"],
-                   sig["gear"], sig["service_brake"], sig["parking_brake"], "")
+                   sig["gear"], sig["service_brake"], sig["parking_brake"], "", generic)
 
 
 # --------------------------------------------------------------------------- 入口
@@ -398,6 +501,7 @@ def load_recording(
     max_frames: int = 200_000,
     progress: Optional[Callable[[float, str], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
+    protocol: Optional[str] = None,
 ) -> Recording:
     """读取一个日志目录或单个文件。
 
@@ -415,7 +519,12 @@ def load_recording(
     if params is None:
         j = summary.get("j1939") or {}
         params = DecodeParams.from_config(j) if j else DecodeParams()
+    protocol = str(protocol or summary.get("protocol") or "j1939")
+    plugin_cfg = dict(summary.get("protocol_config") or {})
+    plugin = create_protocol(protocol, plugin_cfg)
     rec = Recording(path=path, summary=summary, params=params)
+    rec.protocol = plugin.name
+    rec.signal_specs = [s.to_dict() for s in plugin.signal_specs()]
 
     if path.is_dir():
         csvs = _csv_files(path)
@@ -459,7 +568,7 @@ def load_recording(
         except OSError:
             file_size = 1
         rows = 0
-        for item in iterator(file, params):
+        for item in iterator(file, params, plugin):
             builder.add(*item)
             rows += 1
             last_cancel_check += 1
@@ -484,5 +593,8 @@ def load_recording(
     if rec.frame_total == 0:
         rec.warnings.append("没有读到任何报文，请检查文件是否为空")
     if not rec.has_signals:
-        rec.warnings.append("没有解析到 J1939 信号（可能这台车不发对应 PGN，或解析字节需要调整）")
+        rec.warnings.append(
+            f"没有解析到 {plugin.name} 协议信号"
+            + ("（可能这台车不发对应 PGN，或解析字节需要调整）" if plugin.name == "j1939" else "")
+        )
     return rec

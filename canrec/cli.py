@@ -28,14 +28,30 @@ from .config import Config
 from .devices import detect_devices, probe
 from .j1939 import gear_text
 from .loader import load_recording
+from .protocols import available as available_protocols, create as create_protocol
 from .report import build_report
 
 
-def _load(path: str, cfg: Config):
-    rec = load_recording(path)
+def _load(path: str, cfg: Config, protocol: str = ""):
+    rec = load_recording(path, protocol=protocol or None)
     events = build_events(rec, dict(cfg))
     stats = compute_stats(rec, dict(cfg), events)
     return rec, stats, events
+
+
+def cmd_protocols(args, cfg: Config) -> int:
+    print("已注册协议插件：")
+    for p in available_protocols():
+        print(f"  {p['name']:10s} {p['description']}")
+        if args.detail:
+            plugin = create_protocol(p["name"], dict(cfg))
+            specs = plugin.signal_specs()
+            if specs:
+                print("    信号：" + "、".join(
+                    f"{s.key}({s.unit or s.kind})" for s in specs[:12]))
+                if len(specs) > 12:
+                    print(f"    ... 共 {len(specs)} 个信号")
+    return 0
 
 
 def cmd_devices(args, cfg: Config) -> int:
@@ -63,8 +79,9 @@ def cmd_devices(args, cfg: Config) -> int:
 
 
 def cmd_info(args, cfg: Config) -> int:
-    rec, stats, events = _load(args.path, cfg)
+    rec, stats, events = _load(args.path, cfg, getattr(args, "protocol", ""))
     print(f"数据源      : {rec.path}")
+    print(f"解码协议    : {rec.protocol}（{len(rec.signal_specs)} 个信号定义）")
     print(f"格式/分卷   : {rec.source_format.upper()} · {len(rec.parts)} 个文件")
     print(f"时长/帧数   : {format_clock(stats['duration'])} · {stats['frames']:,} 帧 "
           f"({stats['fps']:.0f} 帧/秒)")
@@ -82,6 +99,10 @@ def cmd_info(args, cfg: Config) -> int:
           f"手刹 {stats['parking_brake_count']} 次 / {format_duration(stats['parking_brake_time'])}")
     print(f"事件        : 倒挡 {stats['reverse_count']} · 超速 {stats['overspeed_count']} · "
           f"急刹 {stats['harsh_brake_count']} · 长怠速 {stats['idle_count']}")
+    generic = [(k, len(v)) for k, v in rec.signals_v.items()
+               if k not in ("speed_kmh", "rpm", "gear", "service_brake", "parking_brake")]
+    if generic:
+        print("通用信号    : " + "、".join(f"{k}({n} 点)" for k, n in generic[:12]))
     for w in rec.warnings:
         print(f"警告        : {w}")
     if args.json:
@@ -91,7 +112,7 @@ def cmd_info(args, cfg: Config) -> int:
 
 
 def cmd_report(args, cfg: Config) -> int:
-    rec, stats, events = _load(args.path, cfg)
+    rec, stats, events = _load(args.path, cfg, getattr(args, "protocol", ""))
     out = Path(args.out or (Path(args.path).with_suffix(".html")))
     if out.is_dir():
         out = out / "report.html"
@@ -101,7 +122,7 @@ def cmd_report(args, cfg: Config) -> int:
 
 
 def cmd_signals(args, cfg: Config) -> int:
-    rec, _stats, _events = _load(args.path, cfg)
+    rec, _stats, _events = _load(args.path, cfg, getattr(args, "protocol", ""))
     out = Path(args.out or "signals.csv")
     export_signals_csv(rec, out, args.hz)
     print(f"信号已导出: {out}（{args.hz} Hz）")
@@ -109,7 +130,7 @@ def cmd_signals(args, cfg: Config) -> int:
 
 
 def cmd_events(args, cfg: Config) -> int:
-    rec, stats, events = _load(args.path, cfg)
+    rec, stats, events = _load(args.path, cfg, getattr(args, "protocol", ""))
     out = Path(args.out or "events.json")
     export_events_json(rec, stats, out)
     print(f"事件已导出: {out}（{len(events)} 条）")
@@ -121,6 +142,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", default="", help="指定配置文件（默认读取用户配置）")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_proto = sub.add_parser("protocols", help="列出已注册的协议插件")
+    p_proto.add_argument("--detail", action="store_true", help="同时列出各插件的信号")
 
     p_dev = sub.add_parser("devices", help="检测 USB-CAN 适配器")
     p_dev.add_argument("--probe", action="store_true", help="逐个测试能否收到报文（每个 2 秒）")
@@ -142,11 +166,14 @@ def main(argv: list[str] | None = None) -> int:
     p_events.add_argument("path")
     p_events.add_argument("-o", "--out", default="")
 
+    for p in (p_info, p_report, p_signals, p_events):
+        p.add_argument("--protocol", default="", help="覆盖日志中的协议（j1939/raw/dbc/canopen/isotp）")
+
     args = parser.parse_args(argv)
     cfg = Config.load(Path(args.config)) if args.config else Config.load()
 
-    handlers = {"devices": cmd_devices, "info": cmd_info, "report": cmd_report,
-                "signals": cmd_signals, "events": cmd_events}
+    handlers = {"protocols": cmd_protocols, "devices": cmd_devices, "info": cmd_info,
+                "report": cmd_report, "signals": cmd_signals, "events": cmd_events}
     try:
         return handlers[args.command](args, cfg)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:

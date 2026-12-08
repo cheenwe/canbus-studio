@@ -54,7 +54,7 @@ jobs:
       - name: Self-test the packaged exe
         shell: pwsh
         run: |
-          $exe = "dist/CAN总线录制工具.exe"
+          $exe = "dist/CANBusStudio.exe"
           if (-not (Test-Path $exe)) { Write-Error "exe 未生成"; exit 1 }
           $proc = Start-Process -FilePath $exe `
             -ArgumentList "--selftest","--with-ui","--out","dist/selftest.json" `
@@ -71,11 +71,11 @@ jobs:
         run: |
           $stage = "release_stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "dist/CAN总线录制工具.exe" -Destination $stage
+          Copy-Item "dist/CANBusStudio.exe" -Destination $stage
           Copy-Item "README.md" -Destination $stage
           Copy-Item "dist/selftest.json" -Destination $stage
           $tag = "${{ github.ref_name }}"
-          $zip = "CAN总线录制工具_${tag}_windows.zip"
+          $zip = "CANBusStudio_${tag}_windows.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
           "$hash  $zip" | Out-File -FilePath SHA256SUMS.txt -Encoding utf8
@@ -101,7 +101,7 @@ jobs:
           - **无硬件体验**：接口选 `virtual_sim` 即可完整走一遍录制 → 分析 → 导出
 
           ### 下载与运行
-          1. 下载下方 zip，解压后双击 `CAN总线录制工具.exe`（无需安装 Python）
+          1. 下载下方 zip，解压后双击 `CANBusStudio.exe`（无需安装 Python）
           2. 首次运行如被 Windows Defender 拦截，选择「更多信息 → 仍要运行」
           3. 插上 CAN-USB 适配器，接口选 `serial`、通道填 `COM3`、波特率 `250000`
           4. 点【开始录制】；结束点【停止录制】，数据自动保存并在分析页打开
