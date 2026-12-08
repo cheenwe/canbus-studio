@@ -88,38 +88,42 @@ jobs:
         run: |
           $ver = "${{ github.ref_name }}"
           $notes = @'
-          ## CAN 总线录制分析工具 __VER__
+          ## CANBus Studio __VER__
 
-          通过 CAN-USB 适配器录制车载 CAN 总线，实时显示车速 / 转速 / 挡位 / 脚刹 / 手刹，
-          录制结束后可直接在同一界面做曲线分析、事件识别与报告导出。**只监听，不发送。**
+          协议可插拔的 CAN 总线录制分析工作台。通过 CAN-USB 适配器**只监听、不发送**地接入总线，
+          录制原始帧的同时按所选协议解析信号，实时显示仪表盘与曲线，录制结束后可在同一界面做
+          回放、事件识别与报告导出。
 
-          ### 本版功能
-          - **实时录制**：多接口支持（CANable/slcan、PCAN、Kvaser、SocketCAN、USB2CAN），CSV / JSONL / BLF 三格式同步落盘，可按大小自动分卷
-          - **实时显示**：仪表盘 + 车速/转速双轴滚动曲线 + 实时报文表 + PGN/挡位分布
-          - **数据分析**：打开任意录制批次，滚轮缩放、拖动平移、回放、事件清单（倒挡/超速/急刹/长怠速）
-          - **导出**：单文件 HTML 报告（含 SVG 曲线、挡位时间轴、事件表）、1Hz 信号 CSV、事件 JSON
+          ### 本版功能（v3.0.0）
+          - **五种协议插件**：J1939（默认，商用车车速/转速/挡位/制动）、Raw CAN、DBC（内置解析器，无需额外依赖）、CANopen（心跳/紧急/TPDO，EDS 可选）、UDS / ISO-TP（多帧重组与 DTC/VIN/DID 解析）
+          - **通用信号**：每行新增 `signals` JSON 列，任意协议的信号都能落盘、回读、重采样与导出；事件规则可针对任意信号配置
+          - **实时录制**：多接口支持（CANable/slcan、PCAN、Kvaser、SocketCAN、USB2CAN），CSV / JSONL / BLF 三格式同步落盘，自动分卷
+          - **实时显示**：仪表盘 + 双轴滚动曲线 + 实时报文表
+          - **数据分析**：打开任意录制批次，滚轮缩放、拖动平移、回放、事件清单
+          - **导出**：单文件 HTML 报告、1Hz 信号 CSV、事件 JSON
           - **无硬件体验**：接口选 `virtual_sim` 即可完整走一遍录制 → 分析 → 导出
 
           ### 下载与运行
-          1. 下载下方 zip，解压后双击 `CANBusStudio.exe`（无需安装 Python）
+          1. 下载下方 `CANBusStudio_${ver}_windows.zip`，解压后双击 `CANBusStudio.exe`（无需安装 Python）
           2. 首次运行如被 Windows Defender 拦截，选择「更多信息 → 仍要运行」
           3. 插上 CAN-USB 适配器，接口选 `serial`、通道填 `COM3`、波特率 `250000`
-          4. 点【开始录制】；结束点【停止录制】，数据自动保存并在分析页打开
+          4. 若不是 J1939 车辆，先到「设置 → 协议插件」切换到 `dbc` / `canopen` / `isotp` 并填好对应文件
+          5. 点【开始录制】；结束点【停止录制】，数据自动保存并在分析页打开
 
           ### 校验
-          zip 的 SHA256 见 `SHA256SUMS.txt`。构建流程内置了单元测试与 exe 自检
+          zip 的 SHA256 见 `SHA256SUMS.txt`。构建流程内置了 52 个单元测试与 exe 自检
           （录制 → 三格式回读 → 统计 → 报告 → 界面），全部通过才会发布。
 
           详细接线、解析口径与常见问题见压缩包内 `README.md`。
           '@
-          $notes = $notes.Replace('__VER__', $ver)
+          $notes = $notes.Replace('__VER__', $ver).Replace('${ver}', $ver)
           $notes | Out-File -FilePath release_notes.md -Encoding utf8
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: CAN 总线录制分析工具 ${{ github.ref_name }}
+          name: CANBus Studio ${{ github.ref_name }}
           body_path: release_notes.md
           draft: false
           prerelease: false
